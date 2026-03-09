@@ -24,6 +24,37 @@ resource_fallbacks = {
     "punkt_tab": "punkt",
 }
 
+# Directory containing bundled NLTK data shipped with the package
+BUNDLED_NLTK_DATA_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(__file__)), "assets", "nltk_data"
+)
+
+_bundled_nltk_registered = False
+
+
+def _register_bundled_nltk_data():
+    """Register the bundled NLTK data directory so nltk.data.find() can
+    locate resources shipped with the package without downloading."""
+    global _bundled_nltk_registered
+    if _bundled_nltk_registered:
+        return
+    _bundled_nltk_registered = True
+
+    if not os.path.isdir(BUNDLED_NLTK_DATA_DIR):
+        return
+
+    try:
+        import nltk
+        if BUNDLED_NLTK_DATA_DIR not in nltk.data.path:
+            # Insert at the beginning so bundled data is found first
+            nltk.data.path.insert(0, BUNDLED_NLTK_DATA_DIR)
+            logger.info(
+                f"Registered bundled NLTK data directory: "
+                f"{BUNDLED_NLTK_DATA_DIR}"
+            )
+    except Exception as e:
+        logger.warning(f"Failed to register bundled NLTK data: {e}")
+
 
 def ensure_nltk_resource(resource_path, fallback_package=None):
     """Ensure a specific NLTK resource is available and accessible.
@@ -40,6 +71,9 @@ def ensure_nltk_resource(resource_path, fallback_package=None):
     """
     import nltk
 
+    # Ensure bundled NLTK data is registered before any lookup
+    _register_bundled_nltk_data()
+
     # Check for known problematic paths and map them directly
     for problematic_path, replacement_path in path_mappings.items():
         if problematic_path in resource_path:
@@ -51,11 +85,18 @@ def ensure_nltk_resource(resource_path, fallback_package=None):
             resource_path = replacement_path
             break
 
-    # First, always try to download the fallback package if provided
-    # This ensures the resources are available before we try to access them
+    # Try to find the resource locally (including bundled data) first
+    try:
+        nltk.data.find(resource_path)
+        logger.info(f"NLTK resource '{resource_path}' found locally (bundled or cached)")
+        return True
+    except LookupError:
+        pass
+
+    # Resource not found locally, try to download the fallback package
     if fallback_package:
         try:
-            logger.info(f"Proactively downloading package '{fallback_package}' for " f"resource '{resource_path}'")
+            logger.info(f"NLTK resource '{resource_path}' not found locally, downloading '{fallback_package}'...")
             # Try different download methods, prioritizing the default location
             try:
                 nltk_data_dir = nltk.data.path[0] if nltk.data.path else None

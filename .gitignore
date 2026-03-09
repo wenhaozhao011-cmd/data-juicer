@@ -2,6 +2,7 @@
 # data & resources
 outputs/
 assets/
+!data_juicer/assets/
 
 # setup
 data_juicer.egg-info/

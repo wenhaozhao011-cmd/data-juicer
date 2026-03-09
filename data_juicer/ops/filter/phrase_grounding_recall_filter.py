@@ -189,14 +189,26 @@ class PhraseGroundingRecallFilter(Filter):
             # Import nltk here to ensure it's available
             import nltk
 
-            from data_juicer.utils.nltk_utils import patch_nltk_pickle_security
+            from data_juicer.utils.nltk_utils import (
+                _register_bundled_nltk_data,
+                patch_nltk_pickle_security,
+            )
 
             # Ensure pickle security patches are applied
             patch_nltk_pickle_security()
 
-            # Download required resources if not already available
-            nltk.download("punkt", quiet=True)
-            nltk.download("averaged_perceptron_tagger", quiet=True)
+            # Register bundled NLTK data so local resources are found first
+            _register_bundled_nltk_data()
+
+            # Only download if resources are not found locally (bundled or cached)
+            try:
+                nltk.data.find("tokenizers/punkt/english.pickle")
+            except LookupError:
+                nltk.download("punkt", quiet=True)
+            try:
+                nltk.data.find("taggers/averaged_perceptron_tagger/averaged_perceptron_tagger.pickle")
+            except LookupError:
+                nltk.download("averaged_perceptron_tagger", quiet=True)
         except Exception as e:
             logger.warning(f"Error initializing NLTK resources: {e}. " "NER extraction may not work correctly.")
 

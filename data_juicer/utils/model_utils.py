@@ -18,6 +18,7 @@ from loguru import logger
 from data_juicer.utils.common_utils import nested_access
 from data_juicer.utils.lazy_loader import LazyLoader
 from data_juicer.utils.nltk_utils import (
+    _register_bundled_nltk_data,
     ensure_nltk_resource,
     patch_nltk_pickle_security,
 )
@@ -733,6 +734,9 @@ def prepare_nltk_model(lang, name_pattern="punkt.{}.pickle", **model_params):
     # Ensure pickle security is patched
     patch_nltk_pickle_security()
 
+    # Register bundled NLTK data so local resources are found first
+    _register_bundled_nltk_data()
+
     nltk_to_punkt = {"en": "english", "fr": "french", "pt": "portuguese", "es": "spanish"}
     assert lang in nltk_to_punkt.keys(), "lang must be one of the following: {}".format(list(nltk_to_punkt.keys()))
 
@@ -774,6 +778,9 @@ def prepare_nltk_pos_tagger(**model_params):
 
     # Ensure pickle security is patched
     patch_nltk_pickle_security()
+
+    # Register bundled NLTK data so local resources are found first
+    _register_bundled_nltk_data()
 
     logger.info("Loading NLTK POS tagger model...")
 
