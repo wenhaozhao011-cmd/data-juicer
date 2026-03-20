@@ -11,7 +11,7 @@ from data_juicer.utils.model_utils import get_model, prepare_model
 from ..base_op import OPERATORS, UNFORKABLE, Filter
 from ..op_fusion import LOADED_IMAGES
 
-cv2 = LazyLoader("cv2", "opencv-python")
+cv2 = LazyLoader("cv2", "opencv-contrib-python")
 
 OP_NAME = "image_face_ratio_filter"
 
@@ -67,10 +67,8 @@ class ImageFaceRatioFilter(Filter):
         self.min_ratio = min_ratio
         self.max_ratio = max_ratio
 
-        self.extra_kwargs = self._default_kwargs
-        for key in kwargs:
-            if key in self.extra_kwargs:
-                self.extra_kwargs[key] = kwargs[key]
+        self.extra_kwargs = self._default_kwargs.copy()
+        self.extra_kwargs.update((k, v) for k, v in kwargs.items() if k in self.extra_kwargs)
 
         if any_or_all not in ["any", "all"]:
             raise ValueError(f"Keep strategy [{any_or_all}] is not supported. " f'Can only be one of ["any", "all"].')

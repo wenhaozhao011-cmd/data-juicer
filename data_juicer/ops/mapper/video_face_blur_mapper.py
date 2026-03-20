@@ -18,7 +18,7 @@ from data_juicer.utils.model_utils import get_model, prepare_model
 from ..base_op import OPERATORS, UNFORKABLE, Mapper
 from ..op_fusion import LOADED_VIDEOS
 
-cv2 = LazyLoader("cv2", "opencv-python")
+cv2 = LazyLoader("cv2", "opencv-contrib-python")
 
 OP_NAME = "video_face_blur_mapper"
 
@@ -89,10 +89,8 @@ class VideoFaceBlurMapper(Mapper):
         self.blur_type = blur_type
         self.radius = radius
 
-        self.extra_kwargs = self._default_kwargs
-        for key in kwargs:
-            if key in self.extra_kwargs:
-                self.extra_kwargs[key] = kwargs[key]
+        self.extra_kwargs = self._default_kwargs.copy()
+        self.extra_kwargs.update((k, v) for k, v in kwargs.items() if k in self.extra_kwargs)
 
         self.model_key = prepare_model(model_type="opencv_classifier", model_path=cv_classifier)
         self.save_dir = save_dir
