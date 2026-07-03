@@ -135,6 +135,9 @@ class ColumnWiseAnalysis:
             data = stats_and_meta[column_name]
             # explode data to flatten inner list
             data = data.explode().infer_objects()
+            # convert boolean to int so numpy histogram binning works
+            if data.dtype == bool:
+                data = data.astype(int)
             grid = grid_indexes[i]
             if self.save_stats_in_one_file:
                 if rec_col == 1:
