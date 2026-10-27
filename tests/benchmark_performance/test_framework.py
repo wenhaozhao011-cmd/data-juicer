@@ -1819,6 +1819,183 @@ class RayTraceTest(unittest.TestCase):
         self.response["result"] = []
         self.assertIsNone(self.client.task_trace("bench/one", self.process)["observed_worker_count"])
 
+    def test_incomplete_trace_preserves_known_lifetimes_without_claiming_total_coverage(self):
+        from dj_benchmark.execution import summarize_ray_worker_resources
+
+        self.response["result"][1].update(worker_pid=None, start_time_ms=None)
+        trace = self.client.task_trace("bench/one", self.process)
+        self.assertFalse(trace["api_snapshot_complete"])
+        self.assertFalse(trace["lifetime_complete"])
+        self.assertTrue(trace["known_workers_lifetime_complete"])
+        self.assertEqual(trace["known_execution_worker_count"], 1)
+        self.assertIsNone(trace["execution_worker_count"])
+        self.assertTrue(trace["workers"][0]["lifecycle_verified"])
+        self.assertTrue(any("worker_pid" in item["fields"] for item in trace["task_diagnostics"]))
+        self.assertTrue(any("start_time_ms" in item["fields"] for item in trace["task_diagnostics"]))
+        samples = [{"pid": 456, "node_id": "node-a", "reported_at": 1.2, "rss_bytes": 5, "cpu_time_s": 0.1}]
+        resource = summarize_ray_worker_resources(samples, trace)
+        self.assertEqual(resource["known_execution_worker_count"], 1)
+        self.assertEqual(resource["sampled_worker_count"], 1)
+        self.assertEqual(resource["observed_busy_coverage"], 1.0)
+        self.assertIsNone(resource["execution_worker_count"])
+        self.assertIsNone(resource["busy_coverage"])
+        self.assertFalse(resource["complete"])
+
+    def test_task_api_settle_rereads_and_preserves_missing_first_snapshot(self):
+        from unittest.mock import patch
+
+        initial = copy.deepcopy(self.response)
+        initial["result"][1].update(worker_pid=None, start_time_ms=None)
+        responses = [initial, self.response]
+        original = self.client.state
+        clock = [0.0]
+
+        def state(resource, *args, **kwargs):
+            return responses.pop(0) if resource == "tasks" else original(resource, *args, **kwargs)
+
+        with (
+            patch.object(self.client, "state", side_effect=state),
+            patch("dj_benchmark.execution.time.monotonic", side_effect=lambda: clock[0]),
+            patch("dj_benchmark.execution.time.sleep", side_effect=lambda n: clock.__setitem__(0, clock[0] + n)),
+        ):
+            trace = self.client.task_trace("bench/one", self.process, settle_s=1)
+        self.assertTrue(trace["api_snapshot_complete"])
+        self.assertTrue(trace["lifetime_complete"])
+        self.assertEqual(trace["task_api_poll_count"], 2)
+        self.assertFalse(trace["settle_exhausted"])
+        first, last = trace["task_api_snapshots"]
+        self.assertIsNone(first["tasks"][1]["start_time_ms"])
+        self.assertEqual(last["tasks"][1]["start_time_ms"], 1500)
+        self.assertNotEqual(first["tasks_sha256"], last["tasks_sha256"])
+        self.assertFalse(trace["task_api_observations"][0]["api_snapshot_complete"])
+
+    def test_settle_query_failure_preserves_trace_and_deadline_propagates(self):
+        from unittest.mock import patch
+
+        from dj_benchmark.execution import DeadlineExceeded, summarize_ray_worker_resources
+
+        self.response["total"] = None
+        initial = self.client._task_trace_snapshot("bench/one", self.process)
+        clock = [0.0]
+        with (
+            patch.object(self.client, "_task_trace_snapshot", side_effect=[initial, OSError("离线"), OSError("离线")]),
+            patch("dj_benchmark.execution.time.monotonic", side_effect=lambda: clock[0]),
+            patch("dj_benchmark.execution.time.sleep", side_effect=lambda n: clock.__setitem__(0, clock[0] + n)),
+        ):
+            trace = self.client.task_trace("bench/one", self.process, settle_s=0.5)
+        self.assertEqual(trace["task_api_poll_count"], 3)
+        self.assertEqual(len(trace["task_api_snapshots"]), 1)
+        self.assertEqual(trace["tasks"], self.response["result"])
+        self.assertTrue(trace["workers"][0]["lifecycle_verified"])
+        self.assertIn("离线", trace["task_api_observations"][-1]["query_error"])
+        self.assertFalse(trace["lifetime_complete"])
+        samples = [{"pid": 456, "node_id": "node-a", "reported_at": 1.2, "rss_bytes": 5, "cpu_time_s": 0.1}]
+        self.assertEqual(summarize_ray_worker_resources(samples, trace)["sampled_worker_count"], 1)
+        with patch.object(self.client, "_task_trace_snapshot", side_effect=DeadlineExceeded("截止")):
+            with self.assertRaises(DeadlineExceeded):
+                self.client.task_trace("bench/one", self.process, settle_s=1)
+
+    def test_settle_recovers_from_initial_query_failure(self):
+        from unittest.mock import patch
+
+        final = self.client._task_trace_snapshot("bench/one", self.process)
+        clock = [0.0]
+        with (
+            patch.object(self.client, "_task_trace_snapshot", side_effect=[OSError("暂不可读"), final]),
+            patch("dj_benchmark.execution.time.monotonic", side_effect=lambda: clock[0]),
+            patch("dj_benchmark.execution.time.sleep", side_effect=lambda n: clock.__setitem__(0, clock[0] + n)),
+        ):
+            trace = self.client.task_trace("bench/one", self.process, settle_s=1)
+        self.assertTrue(trace["lifetime_complete"])
+        self.assertEqual(trace["task_api_poll_count"], 2)
+        self.assertIn("query_error", trace["task_api_observations"][0])
+
+    def test_duplicate_attempt_pid_conflict_cannot_attribute_resources(self):
+        from dj_benchmark.execution import summarize_ray_worker_resources
+
+        for patch in ({"worker_pid": 999}, {"worker_pid": 999, "parent_task_id": None}, {"node_id": "other"}):
+            with self.subTest(patch=patch):
+                self.response["result"].append({**self.response["result"][0], **patch})
+                self.response.update(total=3, num_filtered=3, num_after_truncation=3)
+                trace = self.client.task_trace("bench/one", self.process)
+                worker = next(w for w in trace["workers"] if w["worker_id"] == "worker-a")
+                self.assertEqual(worker["role"], "ambiguous_identity")
+                self.assertFalse(worker["lifecycle_verified"])
+                self.assertEqual(worker["task_attempts"], 1)
+                samples = [{"pid": 456, "node_id": "node-a", "reported_at": 1.2, "rss_bytes": 5, "cpu_time_s": 0.1}]
+                self.assertEqual(summarize_ray_worker_resources(samples, trace)["sampled_worker_count"], 0)
+                self.response["result"].pop()
+
+    def test_missing_all_task_times_keeps_resources_but_busy_coverage_unknown(self):
+        from dj_benchmark.execution import summarize_ray_worker_resources
+
+        for task in self.response["result"]:
+            task.update(start_time_ms=None, end_time_ms=None)
+        trace = self.client.task_trace("bench/one", self.process)
+        samples = [
+            {"pid": pid, "node_id": "node-a", "reported_at": 1.2, "rss_bytes": 5, "cpu_time_s": 0.1}
+            for pid in (456, 789)
+        ]
+        resource = summarize_ray_worker_resources(samples, trace)
+        self.assertEqual(resource["sampled_worker_count"], 2)
+        self.assertEqual(resource["worker_peak_rss_bytes_max"], 5)
+        for key in ("observed_busy_coverage", "observed_rss_busy_coverage", "observed_cpu_busy_coverage"):
+            self.assertIsNone(resource[key])
+        self.assertFalse(resource["complete"])
+
+    def test_permanently_missing_task_time_exhausts_settle_and_keeps_partial_scope(self):
+        from unittest.mock import patch
+
+        self.response["result"][1]["start_time_ms"] = 2**64 - 1
+        clock = [0.0]
+        with (
+            patch("dj_benchmark.execution.time.monotonic", side_effect=lambda: clock[0]),
+            patch("dj_benchmark.execution.time.sleep", side_effect=lambda n: clock.__setitem__(0, clock[0] + n)),
+        ):
+            trace = self.client.task_trace("bench/one", self.process, settle_s=0.5)
+        self.assertEqual(trace["task_api_poll_count"], 3)
+        self.assertTrue(trace["settle_exhausted"])
+        self.assertFalse(trace["lifetime_complete"])
+        self.assertEqual(trace["known_execution_worker_count"], 2)
+        self.assertEqual(trace["workers"][1]["busy_ms"], 0)
+        self.assertFalse(trace["stages"][0]["snapshot_complete"])
+        self.assertTrue(any("起止时间" in reason for reason in trace["reasons"]))
+
+    def test_conflicting_worker_pid_and_missing_actor_do_not_receive_resources(self):
+        task = {**self.response["result"][0], "task_id": "conflict", "worker_pid": 999}
+        self.response["result"].append(task)
+        self.response.update(total=3, num_filtered=3, num_after_truncation=3)
+        trace = self.client.task_trace("bench/one", self.process)
+        worker = next(w for w in trace["workers"] if w["worker_id"] == "worker-a")
+        self.assertEqual(worker["role"], "ambiguous_identity")
+        self.assertFalse(worker["lifecycle_verified"])
+        self.assertNotIn("lifecycle", worker)
+        self.response["result"].pop()
+        self.response.update(total=2, num_filtered=2, num_after_truncation=2)
+        self.response["result"][1]["actor_id"] = "missing"
+        trace = self.client.task_trace("bench/one", self.process)
+        self.assertEqual(trace["workers"][1]["role"], "unknown_actor_role")
+        self.assertFalse(trace["known_workers_lifetime_complete"])
+
+    def test_mismatched_worker_lifecycle_is_not_attributed_and_query_failure_keeps_trace(self):
+        from unittest.mock import patch
+
+        from dj_benchmark.execution import summarize_ray_worker_resources
+
+        self.workers["worker-a"]["pid"] = 999
+        trace = self.client.task_trace("bench/one", self.process)
+        worker = trace["workers"][0]
+        self.assertFalse(worker["lifecycle_verified"])
+        self.assertNotIn("lifecycle", worker)
+        samples = [{"pid": 456, "node_id": "node-a", "reported_at": 1.2, "rss_bytes": 5, "cpu_time_s": 0.1}]
+        self.assertEqual(summarize_ray_worker_resources(samples, trace)["sampled_worker_count"], 0)
+        with patch.object(self.client, "worker_lifecycle", side_effect=OSError("节点不可读")):
+            trace = self.client.task_trace("bench/one", self.process)
+        self.assertTrue(trace["api_snapshot_complete"])
+        self.assertFalse(trace["lifetime_complete"])
+        self.assertEqual(len(trace["tasks"]), 2)
+        self.assertTrue(any("查询失败" in reason for reason in trace["lifetime_reasons"]))
+
     def test_ray_baseline_gate_follows_trace_lifetime_and_resource_evidence(self):
         from dj_benchmark.execution import summarize_ray_worker_resources
         from dj_benchmark.runner import _gates
@@ -1871,6 +2048,9 @@ class RayWorkerResourceTest(unittest.TestCase):
     def setUp(self):
         life = {"worker_launch_time_ms": 1000, "start_time_ms": 1100, "end_time_ms": 3000}
         self.trace = {
+            "identity_verified": True,
+            "api_snapshot_complete": True,
+            "lifetime_complete": True,
             "job_window_ms": [900, 2900],
             "workers": [
                 {"worker_id": "a", "pid": 10, "node_id": "n", "role": "execution", "busy_ms": 900, "lifecycle": life},
@@ -1905,6 +2085,33 @@ class RayWorkerResourceTest(unittest.TestCase):
         self.assertEqual(summary["workers_rss_sum_peak_bytes"], 350)
         self.assertEqual(summary["cpu_time_lower_bound_s"], 2.5)
         self.assertEqual(summary["sampler"], {"ticks": 3})
+
+    def test_incomplete_or_unknown_trace_never_claims_full_resource_coverage(self):
+        from dj_benchmark.execution import summarize_ray_worker_resources
+
+        samples = [{**self.sample(pid, 2.0), "rss_bytes": 5, "cpu_time_s": 1} for pid in (10, 11)]
+        trace = {**self.trace, "api_snapshot_complete": False}
+        summary = summarize_ray_worker_resources(samples, trace)
+        self.assertEqual(summary["known_execution_worker_count"], 2)
+        self.assertEqual(summary["observed_busy_coverage"], 1.0)
+        self.assertIsNone(summary["execution_worker_count"])
+        self.assertIsNone(summary["busy_coverage"])
+        self.assertFalse(summary["complete"])
+        summary = summarize_ray_worker_resources([], {"workers": []})
+        self.assertIsNone(summary["execution_worker_count"])
+        self.assertEqual(summary["known_execution_worker_count"], 0)
+        self.assertFalse(summary["trace_complete"])
+
+    def test_zero_busy_time_does_not_fallback_to_worker_count_coverage(self):
+        from dj_benchmark.execution import summarize_ray_worker_resources
+
+        for worker in self.trace["workers"]:
+            worker["busy_ms"] = 0
+        samples = [{**self.sample(pid, 2.0), "rss_bytes": 5, "cpu_time_s": 1} for pid in (10, 11)]
+        summary = summarize_ray_worker_resources(samples, self.trace)
+        self.assertIsNone(summary["busy_coverage"])
+        self.assertFalse(summary["complete"])
+        self.assertEqual(summary["sampled_worker_count"], 2)
 
     def test_coverage_is_weighted_by_busy_time(self):
         from dj_benchmark.execution import summarize_ray_worker_resources

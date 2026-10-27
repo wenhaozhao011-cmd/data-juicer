@@ -261,7 +261,7 @@ def summarize_ray_worker_resources(samples, trace, meta=None):
         launch = _epoch_ms(life.get("worker_launch_time_ms")) or _epoch_ms(life.get("worker_launched_time_ms"))
         begin = launch or _epoch_ms(life.get("start_time_ms"))
         finish = _epoch_ms(life.get("end_time_ms")) or job_end
-        if begin and finish and begin <= finish:
+        if begin and finish and begin <= finish and w.get("lifecycle_verified") is not False:
             windows.setdefault((w["node_id"], w["pid"]), []).append((begin, finish, launch, w))
 
     def owner(sample, moment):
@@ -304,18 +304,29 @@ def summarize_ray_worker_resources(samples, trace, meta=None):
         covered = [k for k, item in workers.items() if metric in item]
         if busy_total > 0:
             return sum(execution[k].get("busy_ms") or 0 for k in covered) / busy_total
-        return len(covered) / len(execution) if execution else None
+        # 没有有效正忙时分母时，worker 数量覆盖率不能冒充忙时覆盖率。
+        return None
 
     rss_coverage, cpu_coverage = coverage("peak_rss_bytes"), coverage("last_cpu_time_s")
     measured = {k for k, item in workers.items() if "peak_rss_bytes" in item and "last_cpu_time_s" in item}
+    trace_complete = all(
+        trace.get(key) is True for key in ("identity_verified", "api_snapshot_complete", "lifetime_complete")
+    )
+    observed_coverage = min(rss_coverage, cpu_coverage) if busy_total > 0 else None
     return {
-        "execution_worker_count": len(execution),
+        "execution_worker_count": len(execution) if trace_complete else None,
+        "known_execution_worker_count": len(execution),
         "sampled_worker_count": len(measured),
-        "busy_coverage": min(rss_coverage, cpu_coverage) if execution else None,
-        "rss_busy_coverage": rss_coverage,
-        "cpu_busy_coverage": cpu_coverage,
+        "busy_coverage": observed_coverage if trace_complete else None,
+        "rss_busy_coverage": rss_coverage if trace_complete else None,
+        "cpu_busy_coverage": cpu_coverage if trace_complete else None,
+        "observed_busy_coverage": observed_coverage,
+        "observed_rss_busy_coverage": rss_coverage,
+        "observed_cpu_busy_coverage": cpu_coverage,
+        "trace_complete": trace_complete,
+        "coverage_scope": "all_execution_workers" if trace_complete else "known_timed_attempts_only_not_whole_job",
         "coverage_threshold": RAY_RESOURCE_COVERAGE_MIN,
-        "complete": bool(execution) and min(rss_coverage, cpu_coverage) >= RAY_RESOURCE_COVERAGE_MIN,
+        "complete": trace_complete and observed_coverage is not None and observed_coverage >= RAY_RESOURCE_COVERAGE_MIN,
         "unsampled_workers": [
             {"worker_id": k, "pid": w["pid"], "node_id": w["node_id"], "busy_ms": w.get("busy_ms")}
             for k, w in execution.items()
@@ -690,7 +701,67 @@ class RayJobsClient:
         return raw["data"]["result"]
 
     def task_trace(self, submission_id, process_identity, settle_s=0):
-        """终态作业的任务快照与执行 worker 生命周期；submission_id 为 None 时按本机 driver PID 关联。"""
+        """在有界收敛窗口内重读任务/生命周期；保留首末原始快照和每次缺口，绝不补造字段。"""
+        from .config import fingerprint
+
+        until = time.monotonic() + min(settle_s, self.budget.remaining())
+        observations, snapshots = [], []
+        polls, trace = 0, None
+        while True:
+            self.budget.check()
+            polls += 1
+            try:
+                trace = self._task_trace_snapshot(submission_id, process_identity)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                error = f"任务追溯重读失败：{type(exc).__name__}: {exc}"
+                observations.append({"captured_at": time.time(), "query_error": error})
+                if trace is not None:
+                    trace["api_snapshot_complete"] = trace["lifetime_complete"] = False
+                    trace["execution_worker_count"] = None
+                    trace["reasons"] = list(dict.fromkeys([*trace["reasons"], error]))
+                    for stage in trace["stages"]:
+                        stage["snapshot_complete"] = False
+                elif time.monotonic() >= until:
+                    raise
+            else:
+                snapshot = {
+                    "captured_at": trace["captured_at"],
+                    "api_metadata": trace.get("api_metadata"),
+                    "tasks": trace["tasks"],
+                    "tasks_sha256": fingerprint(trace["tasks"]),
+                }
+                if len(snapshots) < 2:
+                    snapshots.append(snapshot)
+                else:
+                    snapshots[-1] = snapshot
+                observations.append(
+                    {
+                        "captured_at": trace["captured_at"],
+                        "tasks_sha256": snapshot["tasks_sha256"],
+                        "api_metadata": trace.get("api_metadata"),
+                        "task_diagnostics": trace.get("task_diagnostics", []),
+                        "identity_verified": trace["identity_verified"],
+                        "api_snapshot_complete": trace["api_snapshot_complete"],
+                        "lifetime_complete": trace["lifetime_complete"],
+                        "reasons": list(trace["reasons"]),
+                    }
+                )
+            observations = observations[-100:]
+            if (trace and trace["api_snapshot_complete"] and trace["lifetime_complete"]) or time.monotonic() >= until:
+                break
+            time.sleep(min(0.25, max(0, until - time.monotonic())))
+        trace.update(
+            task_api_observations=observations,
+            task_api_snapshots=snapshots,
+            task_api_poll_count=polls,
+            observations_truncated=polls > len(observations),
+            settle_exhausted=not (trace["api_snapshot_complete"] and trace["lifetime_complete"]),
+            task_api_evidence_scope="first_and_last_full_snapshots; last_100_poll_diagnostics; no_field_inference",
+        )
+        return trace
+
+    def _task_trace_snapshot(self, submission_id, process_identity, settle_s=0):
+        """单次快照；未知总数保持未知，只检查可靠关联的已知 worker。"""
         until = time.monotonic() + min(settle_s, self.budget.remaining())
         while True:
             details = self.details(submission_id) if submission_id else self.driver_job(process_identity)
@@ -771,7 +842,26 @@ class RayJobsClient:
         if response.get("partial_failure_warning") or response.get("warnings"):
             reasons.append("State API 存在部分失败或服务端警告")
         workers, attempts, actor_ids, stages = {}, set(), set(), {}
-        foreign, incomplete, nonterminal = False, False, False
+        foreign, incomplete, timing_incomplete, nonterminal = False, False, False, False
+        diagnostics = []
+
+        def diagnostic(task, fields, reason):
+            diagnostics.append(
+                {
+                    "task_id": task.get("task_id"),
+                    "attempt_number": task.get("attempt_number"),
+                    "name": task.get("name"),
+                    "fields": fields,
+                    "reason": reason,
+                }
+            )
+
+        # 先检查所有原始记录的 worker 身份；重复或缺其他字段的记录也不能隐藏 PID/节点冲突。
+        worker_identities = {}
+        for task in tasks:
+            if task.get("job_id") == job_id and task.get("type") != "DRIVER_TASK":
+                if all(task.get(key) for key in ("worker_id", "node_id", "worker_pid")):
+                    worker_identities.setdefault(task["worker_id"], set()).add((task["node_id"], task["worker_pid"]))
         for task in tasks:
             if task.get("job_id") != job_id:
                 foreign = True
@@ -779,17 +869,28 @@ class RayJobsClient:
             task_id, attempt = task.get("task_id"), task.get("attempt_number")
             if not task_id or not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 0:
                 incomplete = True
+                diagnostic(task, ["task_id", "attempt_number"], "任务身份或重试编号无效")
                 continue
             identity = (task_id, attempt)
             if identity in attempts:
                 incomplete = True
+                diagnostic(task, ["task_id", "attempt_number"], "重复任务尝试；未重复计入并发/忙时")
+                continue
             attempts.add(identity)
             if task.get("type") == "DRIVER_TASK":
                 continue
             if task.get("state") not in ("FINISHED", "FAILED"):
                 nonterminal = True
-            if not all(task.get(key) for key in ("worker_id", "node_id", "worker_pid", "parent_task_id")):
+            if task.get("actor_id"):
+                actor_ids.add(task["actor_id"])
+            missing = [key for key in ("worker_id", "node_id", "worker_pid", "parent_task_id") if not task.get(key)]
+            if missing:
                 incomplete = True
+                diagnostic(task, missing, "执行身份字段缺失")
+                missing_times = [key for key in ("start_time_ms", "end_time_ms") if not _epoch_ms(task.get(key))]
+                if missing_times:
+                    timing_incomplete = True
+                    diagnostic(task, missing_times, "身份字段缺失的任务同时缺少有效起止时间")
                 continue
             identity = (task["node_id"], task["worker_id"])
             worker = workers.setdefault(
@@ -800,10 +901,14 @@ class RayJobsClient:
                     "pid": task["worker_pid"],
                     "task_attempts": 0,
                     "busy_ms": 0,
+                    "identity_conflicted": len(worker_identities.get(identity[1], ())) > 1,
                 },
             )
             if worker["pid"] != task["worker_pid"]:
                 incomplete = True
+                worker["identity_conflicted"] = True
+                diagnostic(task, ["worker_pid"], "同一 worker_id 的 PID 冲突；禁止资源归属")
+                continue
             worker["task_attempts"] += 1
             if task.get("actor_id"):
                 actor_ids.add(task["actor_id"])
@@ -819,10 +924,11 @@ class RayJobsClient:
                 if _number(amount):
                     low, high = stage["required_resources"].get(key, (amount, amount))
                     stage["required_resources"][key] = (min(low, amount), max(high, amount))
-            begin, finish = task.get("start_time_ms"), task.get("end_time_ms")
-            if not (all(_number(v) and v > 0 for v in (begin, finish)) and finish >= begin):
+            begin, finish = _epoch_ms(task.get("start_time_ms")), _epoch_ms(task.get("end_time_ms"))
+            if not (begin and finish and finish >= begin):
                 # 缺少起止时间无法求并发与忙时，不能当作零忙时放行。
-                incomplete = True
+                timing_incomplete = True
+                diagnostic(task, ["start_time_ms", "end_time_ms"], "任务时间缺失、哨兵值或时间范围倒置")
                 continue
             stage["intervals"].append((begin, finish))
             worker["busy_ms"] += finish - begin
@@ -830,6 +936,8 @@ class RayJobsClient:
             reasons.append("任务响应混入其他 job_id；未计入 worker 数")
         if incomplete:
             reasons.append("任务身份、重试编号或 worker/父任务字段缺失或冲突")
+        if timing_incomplete:
+            reasons.append("任务起止时间缺失或异常，无法完整计算并发与忙时")
         if nonterminal:
             reasons.append("终态作业仍含未终态任务，可能存在事件延迟或遗留任务")
         if not workers:
@@ -842,13 +950,27 @@ class RayJobsClient:
             stages=[_stage_summary(name, stage) for name, stage in stages.items()],
             api_snapshot_complete=not reasons,
         )
-        if reasons:
-            return trace
-        lifecycle = self.worker_lifecycle(trace["workers"], actor_ids, settle_s)
+        trace["task_diagnostics"] = diagnostics
+        for task in tasks:
+            worker = workers.get((task.get("node_id"), task.get("worker_id")))
+            if task.get("job_id") == job_id and worker and task.get("actor_id"):
+                ids = worker.setdefault("actor_ids", [])
+                if task["actor_id"] not in ids:
+                    ids.append(task["actor_id"])
+        try:
+            lifecycle = self.worker_lifecycle(trace["workers"], actor_ids, settle_s)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            lifecycle = {"actors": {}, "reasons": [f"已知 worker 生命周期查询失败：{exc}"]}
         trace["actors"] = lifecycle["actors"]
-        trace["execution_worker_count"] = sum(w["role"] == "execution" for w in trace["workers"])
+        known = sum(w.get("role") == "execution" for w in trace["workers"])
+        trace["known_execution_worker_count"] = known
+        trace["execution_worker_count"] = known if trace["api_snapshot_complete"] and not lifecycle["reasons"] else None
         trace["lifetime_reasons"] = lifecycle["reasons"]
-        trace["lifetime_complete"] = not lifecycle["reasons"] and trace["execution_worker_count"] > 0
+        trace["known_workers_lifetime_complete"] = not lifecycle["reasons"] and known > 0
+        trace["lifetime_complete"] = trace["api_snapshot_complete"] and trace["known_workers_lifetime_complete"]
+        for stage in trace["stages"]:
+            stage["snapshot_complete"] = trace["api_snapshot_complete"]
+            stage["scope"] = "known_valid_timed_attempts; concurrency_lower_bound_when_snapshot_incomplete"
         reasons.extend(lifecycle["reasons"])
         return trace
 
@@ -873,7 +995,22 @@ class RayJobsClient:
         pending = {}
         for worker in workers:
             key = (worker["node_id"], worker["pid"])
-            worker["role"] = "execution" if key not in persistent else "detached_system_actor"
+            worker["lifecycle_verified"] = False
+            if worker.get("identity_conflicted"):
+                worker["role"] = "ambiguous_identity"
+                reasons.append("执行 worker 的任务 PID 记录冲突")
+            elif any(
+                actor not in actors or (actors[actor].get("node_id"), actors[actor].get("pid")) != key
+                for actor in worker.get("actor_ids", [])
+            ):
+                worker["role"] = "unknown_actor_role"
+                reasons.append("worker 关联 actor 记录缺失或 PID/节点不符，执行角色未知")
+            else:
+                worker["role"] = (
+                    "execution"
+                    if key not in persistent
+                    else "detached_system_actor" if persistent[key] else "detached_actor"
+                )
             if worker["role"] == "execution":
                 pending[worker["worker_id"]] = worker
         records = {}
@@ -894,6 +1031,9 @@ class RayJobsClient:
             if row is None:
                 reasons.append("执行 worker 在 State API 中缺失或重复")
                 continue
+            if row.get("pid") != worker["pid"] or row.get("node_id") != worker["node_id"]:
+                reasons.append("执行 worker 的 PID/节点与任务记录不一致")
+                continue
             worker["lifecycle"] = {
                 k: row.get(k)
                 for k in (
@@ -906,12 +1046,20 @@ class RayJobsClient:
                     "exit_detail",
                 )
             }
-            if row.get("pid") != worker["pid"] or row.get("node_id") != worker["node_id"]:
-                reasons.append("执行 worker 的 PID/节点与任务记录不一致")
-            elif row.get("is_alive") is not False or not _epoch_ms(row.get("end_time_ms")):
+            begin = (
+                _epoch_ms(row.get("worker_launch_time_ms"))
+                or _epoch_ms(row.get("worker_launched_time_ms"))
+                or _epoch_ms(row.get("start_time_ms"))
+            )
+            finish = _epoch_ms(row.get("end_time_ms"))
+            if row.get("is_alive") is not False or not finish:
                 reasons.append("执行 worker 在作业结束后仍存活或缺少退出时间")
+            elif not begin or begin > finish:
+                reasons.append("执行 worker 缺少合法启动时间或生命周期范围倒置")
             elif row.get("exit_type") not in NORMAL_WORKER_EXITS:
                 reasons.append(f"执行 worker 非预期退出：{row.get('exit_type')}")
+            else:
+                worker["lifecycle_verified"] = True
         return {"reasons": list(dict.fromkeys(reasons)), "actors": actors}
 
     def topology(self):
