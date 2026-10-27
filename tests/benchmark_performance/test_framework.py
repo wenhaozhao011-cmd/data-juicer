@@ -3714,5 +3714,398 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(compare([1], [2])["status"], "insufficient_samples")
 
 
+class CoverageTest(unittest.TestCase):
+    """覆盖审计契约夹具，不执行 42 个真实算子。"""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2])
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def fixture(self, name="whitespace_normalization_mapper", mode="default", level="L1", version="a"):
+        suite, rows = ReportTest().rows()
+        group = suite["groups"][0]
+        group.update(group_id=f"{name}-{mode}-{level}", name="用户自定义别名", level=level)
+        recipe = group["recipe"]
+        recipe.update(executor_type=mode, process=[{name: {"num_proc": 1}}])
+        for i, row in enumerate(rows):
+            row.update(
+                group_id=group["group_id"],
+                run_id=f"{group['group_id']}-{i}",
+                level=level,
+                name=group["name"],
+                recipe=recipe,
+                measurement_contract="external-v3",
+            )
+            row["environment"].update(
+                git_commit=version * 40,
+                git_dirty=False,
+                source_sha256=version * 64,
+                source_hash_scope="test_sources_v2",
+                lockfiles={},
+            )
+        return suite, rows
+
+    def save(self, name, fixtures):
+        from dj_benchmark.execution import atomic_json
+
+        root = self.root / name
+        suite = copy.deepcopy(fixtures[0][0])
+        suite["groups"] = [group for item, _ in fixtures for group in item["groups"]]
+        atomic_json(root / "suite.json", suite)
+        for _, rows in fixtures:
+            for row in rows:
+                atomic_json(root / "runs" / row["run_id"] / "result.json", row)
+        return root
+
+    def read(self, roots, **kwargs):
+        from dj_benchmark.report import read_operator_coverage
+
+        return read_operator_coverage(roots, **kwargs)
+
+    def operator(self, coverage, name="whitespace_normalization_mapper", mode="default"):
+        return next(op for op in coverage["operators"] if op["name"] == name)["executors"][mode]
+
+    def test_missing_catalog_and_selection_sizes(self):
+        for selection, count in (("all", 42), ("phase1", 30), ("mvp", 12)):
+            coverage = self.read([], selection=selection)
+            self.assertEqual(coverage["totals"]["operators"], count)
+            self.assertEqual(len(coverage["missing_slots_any_source"]), count * 2)
+            self.assertFalse(coverage["passed"])
+        with self.assertRaises(ValueError):
+            self.read([], selection="pipelines")
+
+    def test_actual_operator_not_alias_and_duplicate_roots_do_not_count_twice(self):
+        root = self.save("one", [self.fixture()])
+        coverage = self.read([root, root / "."])
+        state = self.operator(coverage)
+        self.assertEqual(state["state"], "qualified_single_operator")
+        self.assertEqual(len(state["qualified_evidence_ids"]), 1)
+        self.assertEqual(coverage["totals"]["qualified_slots_any_source"], 1)
+        self.assertEqual(len(coverage["evidence"]), 1)
+        evidence = coverage["evidence"][0]
+        self.assertEqual((evidence["n_valid"], len(evidence["valid_run_ids"])), (5, 5))
+        self.assertEqual(evidence["group_name"], "用户自定义别名")
+        self.assertFalse(coverage["passed"])
+
+    def test_pipeline_even_one_operator_and_multioperator_never_fill_single_slot(self):
+        for level, multiple in (("L3", False), ("L3", True), ("L1", True)):
+            suite, rows = self.fixture(level=level)
+            if multiple:
+                suite["groups"][0]["recipe"]["process"].append({"text_length_filter": {}})
+            root = self.save(f"{level}-{multiple}", [(suite, rows)])
+            coverage = self.read([root])
+            self.assertEqual(self.operator(coverage)["state"], "valid_observation")
+            self.assertEqual(coverage["totals"]["qualified_slots_any_source"], 0)
+            self.assertFalse(coverage["evidence"][0]["qualified_single_operator"])
+
+    def test_fault_and_l4_and_empty_l0_are_separate_observations(self):
+        for role in ("fault", "sustained_load", "resident", "l0_reference"):
+            suite, rows = self.fixture(level="L0" if role == "l0_reference" else "L4")
+            if role == "fault":
+                suite["groups"][0]["fault"] = {"signal": "SIGINT", "after_s": 1}
+                for row in rows:
+                    row["fault"] = {"signal": "SIGINT", "after_s": 1}
+            if role == "resident":
+                suite["execution"]["resident_duration_s"] = 100
+            if role == "l0_reference":
+                suite["groups"][0]["recipe"]["process"] = []
+            root = self.save(role, [(suite, rows)])
+            coverage = self.read([root])
+            self.assertEqual(coverage["read_errors"], [])
+            self.assertEqual(coverage["evidence"][0]["role"], role)
+            self.assertEqual(coverage["totals"]["qualified_slots_any_source"], 0)
+
+    def test_ray_mapping_is_distinct_and_unsupported_slots_are_not_removed(self):
+        root = self.save("ray", [self.fixture("ray_bts_minhash_deduplicator", "ray")])
+        coverage = self.read([root])
+        state = self.operator(coverage, "document_minhash_deduplicator", "ray")
+        self.assertEqual(state["state"], "qualified_single_operator")
+        self.assertTrue(state["different_implementation"])
+        self.assertEqual(state["catalog_status"], "Beta")
+        self.assertEqual(self.operator(coverage, "document_minhash_deduplicator")["state"], "missing")
+        unsupported = self.operator(coverage, "document_simhash_deduplicator", "ray")
+        self.assertIsNone(unsupported["actual_name"])
+        self.assertTrue(unsupported["required"])
+        self.assertEqual(coverage["totals"]["required_slots"], 84)
+
+    def test_two_incomplete_suites_cannot_pool_repeats(self):
+        roots = []
+        for name in ("first", "second"):
+            suite, rows = self.fixture()
+            roots.append(self.save(name, [(suite, rows[:4])]))
+        coverage = self.read(roots)
+        self.assertEqual([item["n_valid"] for item in coverage["evidence"]], [3, 3])
+        self.assertEqual(coverage["totals"]["qualified_slots_any_source"], 0)
+        self.assertTrue(all("正式有效重复数不足" in item["exclusion_reasons"] for item in coverage["evidence"]))
+
+    def test_source_bundles_prevent_cross_version_completion_but_preserve_same_source_presence(self):
+        from dj_benchmark.catalog import catalog
+
+        names = [entry["name"] for entry in catalog()]
+        first = self.save("first", [self.fixture(name) for name in names[:21]])
+        second = self.save("second", [self.fixture(name, version="b") for name in names[21:]])
+        coverage = self.read([first, second], executor="default")
+        self.assertEqual(coverage["totals"]["qualified_slots_any_source"], 42)
+        self.assertEqual(coverage["totals"]["qualified_slots_same_source_max"], 21)
+        self.assertFalse(coverage["passed"])
+        self.assertTrue(all(len(source["missing_slots"]) == 21 for source in coverage["source_bundles"]))
+        same = self.save("same", [self.fixture(name) for name in names[21:]])
+        coverage = self.read([first, same], executor="default")
+        self.assertTrue(coverage["passed"])
+        self.assertIn("不代表完整参数矩阵", coverage["passed_meaning"])
+        self.assertEqual(coverage["missing_slots_any_source"], [])
+        self.assertFalse(self.read([first, same])["passed"])
+
+    def test_unknown_dirty_mixed_source_and_contract_do_not_qualify(self):
+        for name, patch in (
+            ("unknown", {"source_sha256": None}),
+            ("dirty", {"git_dirty": True}),
+            ("unknown_scope", {"source_hash_scope": None}),
+            ("mixed", {"source_sha256": "b" * 64}),
+        ):
+            suite, rows = self.fixture()
+            rows[-1]["environment"].update(patch)
+            coverage = self.read([self.save(name, [(suite, rows)])])
+            self.assertEqual(coverage["totals"]["qualified_slots_any_source"], 0)
+            self.assertIsNone(coverage["evidence"][0]["source"])
+        suite, rows = self.fixture()
+        rows[0]["measurement_contract"] = "external-v2"
+        coverage = self.read([self.save("warmup-other-contract", [(suite, rows)])])
+        self.assertEqual(coverage["totals"]["qualified_slots_any_source"], 0)
+
+    def test_marker_or_any_run_drift_disqualifies_entire_suite(self):
+        for kind in ("marker", "row"):
+            fixtures = [self.fixture(), self.fixture("text_length_filter")]
+            if kind == "row":
+                fixtures[1][1][-1]["source_environment_unchanged"] = False
+            root = self.save(kind, fixtures)
+            if kind == "marker":
+                (root / "identity_drift.json").write_text("损坏的标记仍表示漂移")
+            coverage = self.read([root])
+            self.assertEqual(coverage["totals"]["qualified_slots_any_source"], 0)
+            self.assertTrue(
+                all(any("漂移" in reason for reason in item["exclusion_reasons"]) for item in coverage["evidence"])
+            )
+
+    def test_read_errors_and_wrong_recipe_fail_closed(self):
+        for kind in ("json", "shape", "operator", "run_id", "slot", "extra"):
+            suite, rows = self.fixture()
+            root = self.save(kind, [(suite, rows)])
+            path = root / "runs" / rows[-1]["run_id"] / "result.json"
+            row = copy.deepcopy(rows[-1])
+            if kind == "json":
+                path.write_text("{broken")
+            elif kind == "shape":
+                path.write_text("[]")
+            elif kind == "extra":
+                extra = root / "runs" / "extra"
+                extra.mkdir()
+                (extra / "result.json").write_text("{}")
+            else:
+                if kind == "operator":
+                    row["recipe"]["process"] = [{"text_length_filter": {}}]
+                elif kind == "run_id":
+                    row["run_id"] = "wrong"
+                else:
+                    row["repeat_index"] = True
+                path.write_text(json.dumps(row))
+            coverage = self.read([root])
+            self.assertTrue(coverage["read_errors"], kind)
+            self.assertFalse(coverage["passed"])
+            self.assertEqual(coverage["totals"]["qualified_slots_any_source"], 0)
+        for content in ("[]", '{"groups": {}}', '{"groups": [{}]}'):
+            root = self.root / "bad-suite"
+            root.mkdir(exist_ok=True)
+            (root / "suite.json").write_text(content)
+            coverage = self.read([root])
+            self.assertTrue(coverage["read_errors"])
+        self.assertTrue(self.read([self.root / "absent"])["read_errors"])
+
+    def test_read_only_without_data_scans_or_stale_aggregate_trust(self):
+        from unittest.mock import patch
+
+        root = self.save("read-only", [self.fixture()])
+        (root / "aggregate.json").write_text('{"passed": true}')
+        before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in root.rglob("*") if path.is_file()}
+        with (
+            patch("dj_benchmark.data.build_manifest", side_effect=AssertionError("不得扫描数据")),
+            patch("dj_benchmark.data.validate_output", side_effect=AssertionError("不得重读大输出")),
+            patch("dj_benchmark.execution.atomic_json", side_effect=AssertionError("不得写结果")),
+        ):
+            coverage = self.read([root])
+        self.assertFalse(coverage["passed"])
+        after = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in root.rglob("*") if path.is_file()}
+        self.assertEqual(before, after)
+
+    def test_concurrent_result_change_and_new_drift_marker_are_rejected(self):
+        from unittest.mock import patch
+
+        from dj_benchmark.report import aggregate
+
+        for kind in ("rewrite", "new_result", "drift"):
+            root = self.save(kind, [self.fixture()])
+
+            def changed(*args, **kwargs):
+                groups = aggregate(*args, **kwargs)
+                if kind == "rewrite":
+                    path = next(root.glob("runs/*/result.json"))
+                    path.write_bytes(path.read_bytes() + b" ")
+                elif kind == "new_result":
+                    path = root / "runs" / "arrived"
+                    path.mkdir()
+                    (path / "result.json").write_text("{}")
+                else:
+                    (root / "identity_drift.json").write_text("{}")
+                return groups
+
+            with patch("dj_benchmark.report.aggregate", side_effect=changed):
+                coverage = self.read([root])
+            self.assertEqual(coverage["totals"]["qualified_slots_any_source"], 0)
+            if kind != "drift":
+                self.assertTrue(coverage["read_errors"])
+
+    def test_cli_strict_deadline_and_incompatible_flags(self):
+        import contextlib
+        import io
+        from unittest.mock import patch
+
+        from dj_benchmark.cli import main
+        from dj_benchmark.execution import DeadlineExceeded
+
+        root = self.save("cli", [self.fixture()])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(main(["coverage", "--results", str(root), "--strict"]), 1)
+        self.assertEqual(json.loads(out.getvalue())["totals"]["operators"], 42)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(
+                main(["coverage", "--results", str(root), "--selection", "mvp", "--executor", "default"]), 0
+            )
+        self.assertEqual(json.loads(out.getvalue())["totals"]["operators"], 12)
+        for extra in (
+            ["--output", "new"],
+            ["--config", "suite.yaml"],
+            ["--resume"],
+            ["--dry-run"],
+            ["--baseline", "old"],
+            ["--modalities", "text,image,audio,video"],
+            ["--selection", "l4"],
+        ):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+                main(["coverage", "--results", str(root), *extra])
+            self.assertEqual(caught.exception.code, 2)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main(["coverage", "--results", str(root), "--deadline", "2000-01-01T00:00:00Z"]), 124)
+        with patch("dj_benchmark.report.read_operator_coverage", side_effect=DeadlineExceeded("中途截止")):
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(main(["coverage", "--results", str(root)]), 124)
+        self.assertFalse((self.root / "new").exists())
+
+    def test_previous_root_is_rechecked_after_later_root_aggregation(self):
+        from unittest.mock import patch
+
+        from dj_benchmark.catalog import catalog
+        from dj_benchmark.report import aggregate
+
+        for kind in ("drift", "rewrite", "new_result"):
+            first = self.save(f"first-{kind}", [self.fixture(op["name"]) for op in catalog() if op["mvp"]])
+            second = self.save(f"second-{kind}", [self.fixture()])
+            calls = []
+
+            def later(*args, **kwargs):
+                groups = aggregate(*args, **kwargs)
+                calls.append(True)
+                if len(calls) == 2:
+                    if kind == "drift":
+                        (first / "identity_drift.json").write_text("{}")
+                    elif kind == "rewrite":
+                        path = next(first.glob("runs/*/result.json"))
+                        path.write_bytes(path.read_bytes() + b" ")
+                    else:
+                        folder = first / "runs" / "late"
+                        folder.mkdir()
+                        (folder / "result.json").write_text("{}")
+                return groups
+
+            with patch("dj_benchmark.report.aggregate", side_effect=later):
+                coverage = self.read([first, second], selection="mvp", executor="default")
+            self.assertFalse(coverage["passed"], kind)
+            self.assertTrue(coverage["read_errors"], kind)
+
+    def test_complete_other_source_does_not_mask_explicit_drift(self):
+        from dj_benchmark.catalog import catalog
+
+        first = self.save("complete", [self.fixture(op["name"]) for op in catalog() if op["mvp"]])
+        second = self.save("drifted", [self.fixture()])
+        (second / "identity_drift.json").write_text("{}")
+        coverage = self.read([first, second], selection="mvp", executor="default")
+        self.assertEqual(coverage["totals"]["qualified_slots_any_source"], 12)
+        self.assertFalse(coverage["passed"])
+        self.assertTrue(coverage["read_errors"])
+
+    def test_failed_attempt_source_conflict_is_not_hidden_by_successful_retries(self):
+        suite, rows = self.fixture()
+        failed = copy.deepcopy(rows[-1])
+        failed.update(run_id="failed-other-source", status="failed", valid=False, baseline_eligible=False)
+        failed["environment"]["source_sha256"] = "b" * 64
+        rows.append(failed)
+        coverage = self.read([self.save("failed-source", [(suite, rows)])])
+        self.assertEqual(coverage["evidence"][0]["n_valid"], 5)
+        self.assertEqual(coverage["totals"]["qualified_slots_any_source"], 0)
+        self.assertTrue(coverage["read_errors"])
+
+    def test_missing_or_invalid_lock_identity_is_not_a_source_bundle(self):
+        for value in (None, [], {"uv.lock": "not-a-hash"}):
+            suite, rows = self.fixture()
+            for row in rows:
+                row["environment"]["lockfiles"] = value
+            root = self.save(f"locks-{str(value)}", [(suite, rows)])
+            coverage = self.read([root])
+            self.assertFalse(coverage["evidence"][0]["qualified_single_operator"])
+            self.assertEqual(coverage["source_bundles"], [])
+        suite, rows = self.fixture()
+        for row in rows:
+            del row["environment"]["lockfiles"]
+        self.assertEqual(self.read([self.save("no-lock-field", [(suite, rows)])])["source_bundles"], [])
+
+    def test_report_coverage_uses_the_same_actual_recipe_validation_as_cli(self):
+        from dj_benchmark.report import write_reports
+
+        suite, rows = self.fixture()
+        for row in rows:
+            row["recipe"] = {**row["recipe"], "process": [{"clean_email_mapper": {"num_proc": 1}}]}
+        root = self.save("recipe-mismatch", [(suite, rows)])
+        coverage = write_reports(root)["operator_coverage"]
+        self.assertTrue(coverage["read_errors"])
+        self.assertFalse(coverage["passed"])
+        self.assertEqual(coverage["totals"]["qualified_slots_any_source"], 0)
+        self.assertFalse(self.operator(coverage)["qualified_evidence_ids"])
+
+    def test_malformed_environment_and_boolean_flags_fail_closed_without_crashing(self):
+        for key, value in (
+            ("environment", [1]),
+            ("baseline_eligible", "false"),
+            ("source_environment_unchanged", "false"),
+        ):
+            suite, rows = self.fixture()
+            rows[-1][key] = value
+            root = self.save(key, [(suite, rows)])
+            coverage = self.read([root])
+            self.assertTrue(coverage["read_errors"])
+            self.assertFalse(coverage["passed"])
+            self.assertEqual(coverage["totals"]["qualified_slots_any_source"], 0)
+
+    def test_report_suite_passed_is_not_redefined_as_all_operator_completion(self):
+        from dj_benchmark.report import write_reports
+
+        root = self.save("report", [self.fixture()])
+        report = write_reports(root)
+        self.assertTrue(report["passed"])
+        self.assertFalse(report["operator_coverage"]["passed"])
+        html = (root / "report.html").read_text()
+        self.assertIn("42 算子实测覆盖", html)
+        self.assertIn("Pipeline、L4、故障与预热不能补单算子覆盖", html)
+
+
 if __name__ == "__main__":
     unittest.main()

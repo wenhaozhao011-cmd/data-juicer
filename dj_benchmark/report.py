@@ -735,6 +735,384 @@ def _read_suite(root):
     return suite
 
 
+def _coverage_source(rows):
+    """源码束不跨源码 Hash 范围或测量合同；环境可不同，但不据此进行性能比较。"""
+    identities = []
+    for row in rows:
+        env = row.get("environment") or {}
+        if not isinstance(env, dict):
+            return None
+        sha = env.get("source_sha256")
+        if (
+            not isinstance(sha, str)
+            or len(sha) != 64
+            or any(char not in "0123456789abcdef" for char in sha)
+            or not isinstance(env.get("git_commit"), str)
+            or not env["git_commit"]
+            or env.get("git_dirty") is not False
+            or not isinstance(env.get("source_hash_scope"), str)
+            or not env["source_hash_scope"]
+            or not isinstance(row.get("measurement_contract", "external-v2"), str)
+            or not row.get("measurement_contract", "external-v2")
+            or not isinstance(env.get("lockfiles"), dict)
+            or any(
+                not isinstance(key, str)
+                or not key
+                or (
+                    value is not None
+                    and (
+                        not isinstance(value, str)
+                        or len(value) != 64
+                        or any(char not in "0123456789abcdef" for char in value)
+                    )
+                )
+                for key, value in env.get("lockfiles", {}).items()
+            )
+        ):
+            return None
+        identities.append(
+            {
+                **{key: env.get(key) for key in ("git_commit", "source_sha256", "source_hash_scope", "lockfiles")},
+                "measurement_contract": row.get("measurement_contract", "external-v2"),
+            }
+        )
+    if not identities or len({canonical(identity) for identity in identities}) != 1:
+        return None
+    return identities[0]
+
+
+def operator_coverage(suites, selection="all", executor="both", check=lambda: None):
+    """按实际配方审计已保存证据；不拼接套件重复，也不把覆盖存在性当成完整压测验收。"""
+    from .catalog import catalog
+
+    if selection not in ("all", "phase1", "mvp") or executor not in ("default", "ray", "both"):
+        raise ValueError("coverage 集合须为 all/phase1/mvp，执行器须为 default/ray/both")
+    entries = [
+        entry
+        for entry in catalog()
+        if selection == "all" or (entry["phase"] == 1 if selection == "phase1" else entry["mvp"])
+    ]
+    required = ("default", "ray") if executor == "both" else (executor,)
+    lookup = {
+        mode: {
+            entry["name" if mode == "default" else "ray_name"]: entry["name"]
+            for entry in entries
+            if entry["name" if mode == "default" else "ray_name"]
+        }
+        for mode in ("default", "ray")
+    }
+    evidence, bundles, read_errors, references = [], {}, [], []
+    slots = {(entry["name"], mode) for entry in entries for mode in required}
+    for saved in suites:
+        check()
+        root, suite, rows = saved["root"], saved["suite"], saved["results"]
+        errors = saved.get("read_errors", [])
+        read_errors.extend(errors)
+        grouped = defaultdict(list)
+        for row in rows:
+            check()
+            grouped[row["group_id"]].append(row)
+        drift = bool(suite.get("_identity_drift")) or any(
+            row.get("status") == "identity_drift" or row.get("source_environment_unchanged") is False for row in rows
+        )
+        known_sources = {canonical(source) for row in rows if (source := _coverage_source([row])) is not None}
+        if len(known_sources) > 1:
+            drift = True
+        if drift:
+            read_errors.append({"path": root, "error": "套件身份漂移或全部运行中存在已知来源冲突"})
+        for group in saved["groups"]:
+            check()
+            recipe = group["recipe"]
+            mode = recipe["executor_type"]
+            actual = [next(iter(operation)) for operation in recipe.get("process", [])]
+            role = (
+                "fault"
+                if group.get("fault")
+                else (
+                    "l0_reference"
+                    if group["level"] == "L0"
+                    else (
+                        "resident"
+                        if (group.get("resident") or {}).get("target_steady_s")
+                        else (
+                            "sustained_load"
+                            if group["level"] == "L4"
+                            else (
+                                "pipeline"
+                                if group["level"] == "L3"
+                                else (
+                                    "single_operator"
+                                    if group["level"] in ("L1", "L2") and len(actual) == 1
+                                    else "multi_operator"
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+            group_rows = grouped[group["group_id"]]
+            verified_rows = [row for row in group_rows if row.get("status") == "success" and row.get("valid")]
+            # 失败/预热不参加耗时统计，但不能隐藏它们保存的来源冲突或来源缺失。
+            source = _coverage_source(group_rows)
+            source_key = fingerprint(source) if source else None
+            reasons = list(group["exclusion_reasons"])
+            if errors:
+                reasons.append("套件存在不可读或不一致证据，不能计入合格覆盖")
+            if drift:
+                reasons.append("套件检测到身份漂移，不能计入合格覆盖")
+            if source is None:
+                reasons.append("干净源码 Hash、来源范围或测量合同缺失/不一致")
+            formal = group["baseline_eligible"] and not reasons
+            item = {
+                "evidence_id": fingerprint([root, group["group_id"]]),
+                "results_root": root,
+                "suite_hash": suite.get("suite_hash"),
+                "group_id": group["group_id"],
+                "group_name": group["name"],
+                "level": group["level"],
+                "role": role,
+                "executor_type": mode,
+                "actual_operators": actual,
+                "parameters": group["parameters"],
+                "dataset_name": group.get("dataset_name"),
+                "dataset_sha256": group.get("dataset_sha256"),
+                "all_run_ids": group["all_run_ids"],
+                "valid_run_ids": group["run_ids"],
+                "n_valid": group["n_valid"],
+                "formal_group_qualified": bool(formal),
+                "qualified_single_operator": bool(formal and role == "single_operator"),
+                "exclusion_reasons": sorted(set(reasons)),
+                "source": source,
+                "source_key": source_key,
+                "measurement_identities": sorted({measurement_identity(row) for row in verified_rows}),
+                "primary_metric": group["primary_metric"],
+                "primary_distribution": group["metrics"][group["primary_metric"]],
+                "state": "valid_observation" if group["n_valid"] else "attempted" if group_rows else "planned",
+            }
+            evidence.append(item)
+            if not actual:
+                references.append(item["evidence_id"])
+            if source_key is not None:
+                bundle = bundles.setdefault(source_key, {"source": source, "evidence_ids": [], "slots": set()})
+                bundle["evidence_ids"].append(item["evidence_id"])
+                if item["qualified_single_operator"] and actual[0] in lookup[mode]:
+                    bundle["slots"].add((lookup[mode][actual[0]], mode))
+    operators = []
+    for entry in entries:
+        check()
+        modes = {}
+        for mode in ("default", "ray"):
+            name = entry["name" if mode == "default" else "ray_name"]
+            observed = [item for item in evidence if item["executor_type"] == mode and name in item["actual_operators"]]
+            qualified = [item for item in observed if item["qualified_single_operator"]]
+            modes[mode] = {
+                "actual_name": name,
+                "catalog_status": entry["status" if mode == "default" else "ray_status"],
+                "different_implementation": bool(name and name != entry["name"]),
+                "required": mode in required,
+                "state": (
+                    "qualified_single_operator"
+                    if qualified
+                    else (
+                        "valid_observation"
+                        if any(item["n_valid"] for item in observed)
+                        else (
+                            "attempted"
+                            if any(item["all_run_ids"] for item in observed)
+                            else "planned" if observed else "missing"
+                        )
+                    )
+                ),
+                "evidence_ids": [item["evidence_id"] for item in observed],
+                "qualified_evidence_ids": [item["evidence_id"] for item in qualified],
+                "reason": (
+                    "目录不提供已确认的 Ray 模板，仍为未满足槽位"
+                    if name is None
+                    else "目录状态不是实测状态；对应实现的输出等价性和算法身份需单独核验"
+                ),
+            }
+        operators.append(
+            {
+                "name": entry["name"],
+                "modality": entry["modality"],
+                "phase": entry["phase"],
+                "resource": entry["resource"],
+                "executors": modes,
+            }
+        )
+    sources = [
+        {
+            "source_key": key,
+            "source": value["source"],
+            "evidence_ids": value["evidence_ids"],
+            "qualified_slots": [{"name": name, "executor_type": mode} for name, mode in sorted(value["slots"] & slots)],
+            "missing_slots": [{"name": name, "executor_type": mode} for name, mode in sorted(slots - value["slots"])],
+            "selected_operator_presence_passed": bool(slots) and not (slots - value["slots"]),
+        }
+        for key, value in sorted(bundles.items())
+    ]
+    union = set().union(*(value["slots"] for value in bundles.values())) & slots
+    return {
+        "schema_version": "1.0",
+        "scope": "saved_group_qualification_read_only_not_output_revalidation_or_complete_stress_plan",
+        "selection": selection,
+        "required_executors": list(required),
+        "passed": not read_errors and any(source["selected_operator_presence_passed"] for source in sources),
+        "passed_meaning": "同一源码束在每个所选算子/执行器至少有一个独立合格组；不代表完整参数矩阵、长稳、GPU或多节点验收",
+        "totals": {
+            "operators": len(entries),
+            "required_slots": len(slots),
+            "evidence_groups": len(evidence),
+            "qualified_slots_any_source": len(union),
+            "qualified_slots_same_source_max": max(
+                (len(value["slots"] & slots) for value in bundles.values()), default=0
+            ),
+        },
+        "missing_slots_any_source": [{"name": name, "executor_type": mode} for name, mode in sorted(slots - union)],
+        "operators": operators,
+        "evidence": evidence,
+        "l0_reference_evidence_ids": references,
+        "source_bundles": sources,
+        "read_errors": read_errors,
+        "limitations": [
+            "按实际 process 标识匹配，不按组名猜测；Pipeline（包括单算子 L3）、L4 和故障组不能补单算子覆盖",
+            "每套件独立重聚合重复槽位、预热和 CV；跨套件不拼接样本，跨源码束不拼接通过结论",
+            "只检查保存的结果和原门禁，不重跑算子、不重扫输入/输出；不独立证明产物未被事后改变",
+            "不同硬件/环境可以分别登记，measurement_identities 保留；不能据覆盖计数直接比较性能",
+            "只读边界快照复核不是文件系统事务或持续监控；建议在测量结束后审计",
+        ],
+    }
+
+
+def _coverage_snapshot_check(root, snapshots, paths, check):
+    """在全部目录读取/聚合后统一复核，避免后续目录处理期间漏掉先前目录变化。"""
+    from .config import ConfigError
+
+    for path, (expected_stat, content) in snapshots.items():
+        check()
+        stat = path.stat()
+        signature = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        if signature != expected_stat:
+            raise ConfigError(f"审计期间证据变化：{path}")
+        actual = path.read_bytes()
+        stat = path.stat()
+        signature = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        if actual != content or signature != expected_stat:
+            raise ConfigError(f"审计期间证据内容变化：{path}")
+    if paths != sorted((root / "runs").glob("*/result.json")):
+        raise ConfigError("审计期间结果文件集合变化；请在测量结束后重查")
+
+
+def read_operator_coverage(roots, selection="all", executor="both", check=lambda: None):
+    """跨目录只读重聚合；读取期间内容或结果集合变化使该套件 fail-closed。"""
+    from .config import ConfigError
+
+    saved, seen = [], set()
+    for value in roots:
+        check()
+        root = Path(value).expanduser().resolve()
+        if root in seen:
+            continue
+        seen.add(root)
+        suite, rows, groups, errors, snapshots, paths = {}, [], [], [], {}, []
+
+        def signature(stat):
+            return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+        def operations(recipe):
+            process = recipe["process"]
+            if not isinstance(process, list) or any(
+                not isinstance(op, dict)
+                or len(op) != 1
+                or not isinstance(next(iter(op)), str)
+                or not next(iter(op))
+                or not isinstance(next(iter(op.values())), dict)
+                for op in process
+            ):
+                raise ConfigError("process 格式损坏")
+            return [next(iter(op)) for op in process]
+
+        def read(path):
+            check()
+            before = path.stat()
+            content = path.read_bytes()
+            after = path.stat()
+            if signature(before) != signature(after):
+                raise ConfigError(f"读取期间证据变化：{path}")
+            snapshots[path] = (signature(after), content)
+            return json.loads(content)
+
+        try:
+            suite = read(root / "suite.json")
+            if not isinstance(suite, dict) or not isinstance(suite.get("groups"), list):
+                raise ConfigError("suite 必须含 groups 列表")
+            planned = {}
+            for group in suite["groups"]:
+                recipe = group["recipe"]
+                if not isinstance(group["group_id"], str) or group["group_id"] in planned:
+                    raise ConfigError("suite group_id 缺失或重复")
+                if recipe["executor_type"] not in ("default", "ray"):
+                    raise ConfigError("suite executor_type 未支持")
+                operations(recipe)
+                planned[group["group_id"]] = group
+            paths = sorted((root / "runs").glob("*/result.json"))
+            for path in paths:
+                check()
+                try:
+                    row = read(path)
+                    if not isinstance(row, dict) or row.get("run_id") != path.parent.name:
+                        raise ConfigError("result 必须为对象且 run_id 须匹配目录")
+                    group = planned[row["group_id"]]
+                    if (
+                        not isinstance(row["is_warmup"], bool)
+                        or type(row["repeat_index"]) is not int
+                        or row["repeat_index"] < 0
+                        or not isinstance(row.get("valid"), bool)
+                        or ("baseline_eligible" in row and not isinstance(row["baseline_eligible"], bool))
+                        or (
+                            "source_environment_unchanged" in row
+                            and not isinstance(row["source_environment_unchanged"], (bool, type(None)))
+                        )
+                        or row.get("level") != group["level"]
+                        or row["recipe"]["executor_type"] != group["recipe"]["executor_type"]
+                        or operations(row["recipe"]) != operations(group["recipe"])
+                    ):
+                        raise ConfigError("result 槽位或实际算子与 suite 不一致")
+                    rows.append(row)
+                except (OSError, ValueError, TypeError, KeyError, AttributeError, StopIteration) as exc:
+                    errors.append({"path": str(path), "error": str(exc)})
+            if (root / "identity_drift.json").exists():
+                suite["_identity_drift"] = {"detected": True}
+            groups = aggregate(rows, suite, check)
+            annotate_comparisons(groups)
+            _coverage_snapshot_check(root, snapshots, paths, check)
+            if (root / "identity_drift.json").exists():
+                suite["_identity_drift"] = {"detected": True}
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, StopIteration) as exc:
+            errors.append({"path": str(root), "error": str(exc)})
+        saved.append(
+            {
+                "root": str(root),
+                "suite": suite if isinstance(suite, dict) else {},
+                "results": rows,
+                "groups": groups,
+                "read_errors": errors,
+                "_snapshots": snapshots,
+                "_paths": paths,
+            }
+        )
+    for item in saved:
+        check()
+        root = Path(item["root"])
+        try:
+            _coverage_snapshot_check(root, item["_snapshots"], item["_paths"], check)
+            if (root / "identity_drift.json").exists() or (root / "identity_drift.json").is_symlink():
+                item["suite"]["_identity_drift"] = {"detected": True}
+        except (OSError, ValueError) as exc:
+            item["read_errors"].append({"path": str(root), "error": str(exc)})
+    return operator_coverage(saved, selection, executor, check)
+
+
 def write_reports(root, baseline=None, check=lambda: None):
     check()
     root = Path(root)
@@ -793,6 +1171,7 @@ def write_reports(root, baseline=None, check=lambda: None):
         "equivalence": equivalence,
         "read_errors": errors,
         "identity_drift": suite.get("_identity_drift"),
+        "operator_coverage": read_operator_coverage([root], check=check),
         "totals": {
             "runs": len(results),
             "groups": len(groups),
@@ -1023,8 +1402,47 @@ summary{cursor:pointer;color:#2164a8;padding:8px 0}details{margin-top:10px}
         ("缺失有效槽位", totals["missing_valid_slots"]),
     ]:
         page.append(f"<div class='kpi'><span class='muted'>{label}</span><strong>{value}</strong></div>")
+    page.append("</div>")
+    if coverage := report.get("operator_coverage"):
+        labels = {
+            "qualified_single_operator": "单算子合格组",
+            "valid_observation": "仅有效观察",
+            "attempted": "已尝试，未有效",
+            "planned": "仅计划/模板",
+            "missing": "缺证据",
+        }
+        counts = coverage["totals"]
+        page.append(
+            "<section id='operator-coverage'><h2>42 算子实测覆盖</h2>"
+            "<p>独立于本套件基线门：覆盖存在性不代表完整压力测试验收。Pipeline、L4、故障与预热不能补单算子覆盖。</p>"
+            f"<p>同一源码束的合格单算子/执行器槽位最多 {counts['qualified_slots_same_source_max']} / "
+            f"{counts['required_slots']}；跨源码零散槽位 {counts['qualified_slots_any_source']}，不合并通过结论。</p>"
+            "<details><summary>查看算子清单（Default / Ray 分列）</summary>"
+        )
+        page.append(
+            _table(
+                ["算子", "模态", "Default 实测状态", "Ray 实测状态", "Ray 目录状态"],
+                [
+                    (
+                        op["name"],
+                        op["modality"],
+                        labels[op["executors"]["default"]["state"]],
+                        labels[op["executors"]["ray"]["state"]],
+                        op["executors"]["ray"]["catalog_status"],
+                    )
+                    for op in coverage["operators"]
+                ],
+            )
+        )
+        page.append(
+            "</details><details><summary>源码束与缺失槽位</summary><pre>"
+            + _text(coverage["source_bundles"])
+            + "</pre></details>"
+            "<p class='muted'>详细 group_id、run_ids、参数、源码及排除原因见聚合 JSON 的 operator_coverage；"
+            "此处只审计已保存门禁，不重读产物验证内容。</p></section>"
+        )
     page.append(
-        "</div><section><h2>耗时分布</h2><p class='muted'>L1/L2 为算子时间，其余为端到端时间。点：中位数；框：IQR；线：最小—最大。琥珀色为探索性数据，不具备正式基线资格。</p>"
+        "<section><h2>耗时分布</h2><p class='muted'>L1/L2 为算子时间，其余为端到端时间。点：中位数；框：IQR；线：最小—最大。琥珀色为探索性数据，不具备正式基线资格。</p>"
     )
     page.append(distribution_chart(report["groups"]) + "</section>")
     if report["scaling"]:

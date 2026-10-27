@@ -360,6 +360,26 @@ def check_suite(suite, check=lambda: None):
 
 
 def _dispatch(args, parser):
+    if args.action != "coverage" and (args.results is not None or args.executor is not None):
+        parser.error("--results 和 --executor 仅用于 coverage")
+    if args.action == "coverage":
+        allowed = {"--results", "--selection", "--executor", "--strict", "--deadline"}
+        if args._specified_options - allowed:
+            parser.error("coverage 只接受 --results、--selection、--executor、--strict 和 --deadline，不写结果")
+        if not args.results:
+            parser.error("coverage 需要 --results 一个或多个已有结果目录")
+        if args.selection not in (None, "all", "phase1", "mvp"):
+            parser.error("coverage --selection 仅支持 all、phase1 或 mvp 算子集合")
+        from .report import read_operator_coverage
+
+        budget = Budget(args.deadline)
+        with deadline_guard(budget):
+            coverage = read_operator_coverage(
+                args.results, selection=args.selection or "all", executor=args.executor or "both", check=budget.check
+            )
+            budget.check()
+            print(json.dumps(coverage, indent=2, ensure_ascii=False, allow_nan=False))
+        return 1 if args.strict and not coverage["passed"] else 0
     if args.action == "check" and (args.dry_run or args.resume or args.baseline is not None or args.strict):
         parser.error("check 不能与 --dry-run、--resume、--baseline 或 --strict 组合")
     budget = Budget(args.deadline)
@@ -426,7 +446,7 @@ def _dispatch(args, parser):
             else:
                 if not args.output:
                     parser.error("init 需要 --output 模板目录")
-                paths = write_templates(Path(args.output), selection=args.selection, check=budget.check)
+                paths = write_templates(Path(args.output), selection=args.selection or "phase1", check=budget.check)
                 print(f"已生成 {len(paths)} 个 YAML 模板：{args.output}；请先设置输入、黄金结果和模型路径")
         return 0
     if not args.config:
@@ -467,7 +487,7 @@ def main(argv=None):
         "action",
         nargs="?",
         default="run",
-        choices=["run", "check", "manifest", "report", "catalog", "init", "fixtures", "worker"],
+        choices=["run", "check", "manifest", "report", "coverage", "catalog", "init", "fixtures", "worker"],
         help="check 仅离线只读检查本地输入，不执行算子或验证动态环境及基线",
     )
     parser.add_argument("--config", "-c", help="测试套件 YAML")
@@ -490,14 +510,18 @@ def main(argv=None):
     parser.add_argument("--media-root", help="媒体相对路径的基准目录")
     parser.add_argument(
         "--selection",
-        default="phase1",
         choices=["phase1", "all", "mvp", "pipelines", "l0", "l2", "l4"],
-        help="init 模板集合",
+        help="init 模板集合（默认 phase1）；coverage 算子集合（默认 all）",
     )
+    parser.add_argument("--results", nargs="+", help="coverage 只读审计的已有结果目录，可跨套件；JSON 输出到 stdout")
+    parser.add_argument("--executor", choices=["default", "ray", "both"], help="coverage 必需执行器，默认 both")
     parser.add_argument("--baseline", help="回归比较的历史结果目录")
     parser.add_argument("--strict", action="store_true", help="正式基线门未通过、不可比较或回退时返回非零")
     parser.add_argument("--payload", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    args._specified_options = {
+        token.split("=", 1)[0] for token in (sys.argv[1:] if argv is None else argv) if token.startswith("-")
+    }
     previous = signal.getsignal(signal.SIGTERM)
 
     def interrupt(signum, frame):
