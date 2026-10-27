@@ -1,7 +1,11 @@
 """Hatchling build hook for compiling C++ extensions."""
 
+import json
 import subprocess
 import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
 
 from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 
@@ -17,6 +21,39 @@ class CustomBuildHook(BuildHookInterface):
         # Only compile for wheel builds; skip on macOS (C++/OpenMP toolchain issues)
         if self.target_name == "wheel" and sys.platform != "darwin":
             self._build_extensions()
+        if version != "editable":
+            self._embed_build_info(build_data)
+
+    def _embed_build_info(self, build_data):
+        """Record the builder's Git state so installed benchmarks never infer it from the caller's cwd."""
+        root = Path(self.root).resolve()
+        relative = "dj_benchmark/_build_info.json"
+
+        def git(*args):
+            try:
+                return subprocess.check_output(
+                    ["git", "-C", str(root), *args], stderr=subprocess.DEVNULL, timeout=10, text=True
+                ).strip()
+            except (OSError, subprocess.SubprocessError):
+                return None
+
+        top = git("rev-parse", "--show-toplevel")
+        if not top or Path(top).resolve() != root:
+            # Wheels built from an sdist reuse the provenance already embedded in it.
+            return
+        status = git("status", "--porcelain", "--untracked-files=normal")
+        info = {
+            "schema_version": 1,
+            "git_commit": git("rev-parse", "HEAD"),
+            "git_dirty": bool(status) if status is not None else None,
+            "built_at": datetime.now(timezone.utc).isoformat(),
+            "target": self.target_name,
+            "scope": "builder_git_state_at_build_time",
+        }
+        directory = Path(tempfile.mkdtemp(prefix="dj-build-info-"))
+        path = directory / "_build_info.json"
+        path.write_text(json.dumps(info, indent=2), encoding="utf-8")
+        build_data.setdefault("force_include", {})[str(path)] = relative
 
     def _build_extensions(self):
         """Build C++ extensions using setuptools."""

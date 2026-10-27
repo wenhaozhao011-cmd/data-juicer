@@ -24,6 +24,7 @@ dependencies = [
     "loguru", # logging
     "tqdm", # progress bars
     "jsonargparse[signatures]", # configuration
+    "PyYAML>=6.0", # 外置性能测试 YAML 配置
     "jsonlines", # JSONL handling
     "zstandard", # compression
     "lz4", # compression
@@ -188,6 +189,7 @@ all = [
 
 [project.scripts]
 dj-process = "data_juicer.tools.process_data:main"
+dj-benchmark = "dj_benchmark.cli:main"
 dj-analyze = "data_juicer.tools.analyze_data:main"
 dj-install = "data_juicer.tools.dj_install:main"
 dj-mcp = "data_juicer.tools.mcp_server:main"
@@ -206,7 +208,7 @@ build-backend = "hatchling.build"
 path = "data_juicer/__init__.py"
 
 [tool.hatch.build.targets.wheel]
-packages = ["data_juicer", "tools"]
+packages = ["data_juicer", "tools", "dj_benchmark"]
 include = ["uv.lock", "pyproject.toml"]
 
 [tool.hatch.build.targets.wheel.hooks.custom]

@@ -1,0 +1,29 @@
+# 小规模真实链路验证，不可作为正式性能基线。
+schema_version: 1
+name: local-smoke
+output_dir: ../../../outputs/benchmark-smoke
+recipe:
+  dataset_path: ../fixtures/text.jsonl
+  text_keys: text
+  process:
+    - whitespace_normalization_mapper: {}
+matrix:
+  concurrency: [1, 2]
+execution:
+  warmups: 0
+  repeats: 1
+  timeout_s: 60
+  cleanup_grace_s: 2
+  gpu: false
+  offline: true
+  fail_fast: true
+  cwd: ../../..
+  temp_root: ../../../outputs/t
+validation:
+  kind: mapper
+  id_key: id
+  required_fields: [id, text]
+  include_fields: [id, text]
+  golden: ../fixtures/whitespace_golden.jsonl
+statistics:
+  rerun_high_cv: false

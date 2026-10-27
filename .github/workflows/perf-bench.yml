@@ -5,6 +5,17 @@ name: performance_benchmark
 
 on:
   workflow_dispatch:
+    inputs:
+      suite_config:
+        description: '外置框架 YAML（为空时运行旧性能流程）'
+        required: false
+        default: ''
+        type: string
+      baseline_dir:
+        description: '自托管机器上的历史结果目录（可选；不匹配会使严格门禁失败）'
+        required: false
+        default: ''
+        type: string
   push:
     branches:
       - main
@@ -16,7 +27,62 @@ env:
   ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: true
 
 jobs:
+  framework_contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: 安装轻量验证依赖
+        run: python -m pip install 'PyYAML>=6' psutil Pillow
+      - name: 验证配置、生命周期、统计和全部模板
+        run: python -m unittest discover -s tests/benchmark_performance -p test_framework.py
+      - name: 静态预览真实冒烟配置
+        run: python -m dj_benchmark --config tests/benchmark_performance/configs/runner_smoke.yaml --dry-run
+
+  yaml_baseline:
+    if: github.event_name == 'workflow_dispatch' && inputs.suite_config != ''
+    needs: framework_contract
+    runs-on: [GPU, unittest]
+    environment: Testing
+    timeout-minutes: 360
+    concurrency:
+      group: data-juicer-yaml-performance-machine
+      cancel-in-progress: false
+    env:
+      SUITE_CONFIG: ${{ inputs.suite_config }}
+      BASELINE_DIR: ${{ inputs.baseline_dir }}
+      RESULT_DIR: ${{ github.workspace }}/outputs/ci-benchmark-${{ github.run_id }}-${{ github.run_attempt }}
+      HF_HUB_OFFLINE: '1'
+      HF_DATASETS_OFFLINE: '1'
+      TRANSFORMERS_OFFLINE: '1'
+      UV_OFFLINE: '1'
+      PIP_NO_INDEX: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - name: 校验 YAML（数据、模型、解释器和集群必须预先部署）
+        run: python -m dj_benchmark --config "$SUITE_CONFIG" --output "$RESULT_DIR" --dry-run
+      - name: 执行并检查正式基线与回归门
+        shell: bash
+        run: |
+          set -euo pipefail
+          deadline=$(python -c 'from datetime import datetime,timedelta,timezone; print((datetime.now(timezone.utc)+timedelta(hours=5,minutes=50)).isoformat())')
+          args=(--config "$SUITE_CONFIG" --output "$RESULT_DIR" --deadline "$deadline" --strict)
+          if [ -n "$BASELINE_DIR" ]; then args+=(--baseline "$BASELINE_DIR"); fi
+          python -m dj_benchmark "${args[@]}"
+      - name: 保留成功或失败的完整审计产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: yaml-benchmark-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.RESULT_DIR }}
+          if-no-files-found: warn
+          retention-days: 30
+
   perf_bench:
+    if: github.event_name != 'workflow_dispatch' || inputs.suite_config == ''
     runs-on: [GPU, unittest]
     environment: Testing
     steps:
