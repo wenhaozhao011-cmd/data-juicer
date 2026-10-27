@@ -225,6 +225,8 @@ def load_suite(path, overrides=None):
             "deadline": None,
             "cleanup_grace_s": 3,
             "sample_interval_s": 0.5,
+            "output_visibility_timeout_s": 0,
+            "output_visibility_poll_s": 2,
             "gpu": True,
             "offline": True,
             "retries": 0,
@@ -257,6 +259,8 @@ def load_suite(path, overrides=None):
             "deadline",
             "cleanup_grace_s",
             "sample_interval_s",
+            "output_visibility_timeout_s",
+            "output_visibility_poll_s",
             "gpu",
             "offline",
             "retries",
@@ -286,8 +290,9 @@ def load_suite(path, overrides=None):
         _number(execution[key], key, 0, True)
     for key in ("repeats", "max_runs"):
         _number(execution[key], key, 1, True)
-    for key in ("timeout_s", "sample_interval_s", "cleanup_grace_s"):
+    for key in ("timeout_s", "sample_interval_s", "cleanup_grace_s", "output_visibility_poll_s"):
         _number(execution[key], key, 0.01)
+    _number(execution["output_visibility_timeout_s"], "output_visibility_timeout_s", 0)
     _number(execution["soak_duration_s"], "soak_duration_s", 0)
     _number(execution["resident_duration_s"], "resident_duration_s", 0)
     if execution["soak_duration_s"] and execution["resident_duration_s"]:

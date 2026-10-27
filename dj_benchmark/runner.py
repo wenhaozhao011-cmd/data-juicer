@@ -28,7 +28,7 @@ from .data import (
     manifest_binding_errors,
     media_leaves,
     records,
-    validate_output,
+    validate_visible_output,
     verify_manifest,
     workload_fingerprint,
 )
@@ -550,8 +550,16 @@ def run_once(group, execution, statistics, run_dir, budget, repeat_index=0, warm
         if result["status"] == "success":
             budget.check()
             result.update(
-                validate_output(
-                    recipe["export_path"], manifest, group["validation"], run_dir, budget.check, scratch_dir=temp_dir
+                validate_visible_output(
+                    recipe["export_path"],
+                    manifest,
+                    group["validation"],
+                    run_dir,
+                    budget.check,
+                    scratch_dir=temp_dir,
+                    timeout_s=execution.get("output_visibility_timeout_s", 0),
+                    poll_s=execution.get("output_visibility_poll_s", 2),
+                    log_output_records=result.get("log_output_records"),
                 )
             )
             integrity_errors = verify_manifest(manifest, budget.check)

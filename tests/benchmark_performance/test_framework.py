@@ -97,6 +97,10 @@ class ConfigTest(unittest.TestCase):
             {"typo": True},
             {"execution": {"repeats": 0}},
             {"execution": {"timeout_s": float("nan")}},
+            {"execution": {"output_visibility_timeout_s": -1}},
+            {"execution": {"output_visibility_timeout_s": float("inf")}},
+            {"execution": {"output_visibility_poll_s": 0}},
+            {"execution": {"output_visibility_poll_s": True}},
             {"execution": {"command": "echo bad"}},
             {"execution": {"page_cache_state": "cold"}},
             {"execution": {"gpu": "false"}},
@@ -750,6 +754,180 @@ class DataTest(unittest.TestCase):
             validate_output(self.input, manifest, rules, self.root, stop, scratch_dir=scratch)
         self.assertEqual(list(scratch.iterdir()), [])
         self.assertTrue(self.input.exists())
+
+    def visibility(self, path, on_sleep=lambda: None, check=lambda: None, **options):
+        from unittest.mock import patch
+
+        from dj_benchmark.data import build_manifest, validate_visible_output
+
+        clock = [0.0]
+
+        def sleep(delta):
+            clock[0] += delta
+            on_sleep()
+
+        with (
+            patch("dj_benchmark.data.time.monotonic", side_effect=lambda: clock[0]),
+            patch("dj_benchmark.data.time.sleep", side_effect=sleep),
+        ):
+            return validate_visible_output(
+                path,
+                build_manifest(self.input),
+                {"kind": "mapper", "id_key": "id", "golden": str(self.input)},
+                self.root,
+                check=check,
+                timeout_s=0.3,
+                poll_s=0.1,
+                **options,
+            )
+
+    def test_output_visibility_retries_missing_shards_and_retains_failed_evidence(self):
+        output = self.root / "export"
+        output.mkdir()
+        self.write(output / "a.jsonl", self.rows[:1])
+        outcome = self.visibility(
+            output, on_sleep=lambda: self.write(output / "b.jsonl", self.rows[1:]), log_output_records=2
+        )
+        self.assertTrue(outcome["correctness_passed"])
+        self.assertTrue(outcome["golden_verified"])
+        self.assertEqual(outcome["output_records"], 2)
+        self.assertEqual(outcome["output_visibility"]["attempts"], 2)
+        evidence = [json.loads(line) for line in (self.root / "output_visibility.jsonl").read_text().splitlines()]
+        evidence = [entry for entry in evidence if entry["event"] == "finished"]
+        self.assertEqual([e["output_records"] for e in evidence], [1, 2])
+        self.assertEqual([e["accepted"] for e in evidence], [False, True])
+        self.assertNotEqual(evidence[0]["output_hash"], evidence[1]["output_hash"])
+
+    def test_output_visibility_missing_path_and_partial_json_can_recover(self):
+        for name, partial in (
+            ("not-yet-visible.jsonl", None),
+            ("partial.jsonl", '{"id":'),
+            ("partial.json", '{"id":'),
+            ("partial-utf8.jsonl", b'{"text":"\xe4'),
+        ):
+            path = self.root / name
+            if isinstance(partial, bytes):
+                path.write_bytes(partial)
+            elif partial is not None:
+                path.write_text(partial)
+            outcome = self.visibility(path, on_sleep=lambda: self.write(path, self.rows))
+            self.assertTrue(outcome["correctness_passed"])
+            self.assertEqual(outcome["output_visibility"]["attempts"], 2)
+
+    def test_output_visibility_timeout_never_fabricates_rows_or_accepts_bad_content(self):
+        path = self.root / "wrong.jsonl"
+        self.write(path, [{**row, "text": "wrong"} for row in self.rows])
+        outcome = self.visibility(path, log_output_records=2)
+        self.assertFalse(outcome["correctness_passed"])
+        self.assertFalse(outcome["semantic_verified"])
+        self.assertTrue(outcome["output_visibility"]["timed_out"])
+        self.assertEqual(outcome["output_records"], 2)
+        self.assertTrue(any("Hash" in error for error in outcome["correctness_detail"]))
+        self.write(path, self.rows[:1])
+        outcome = self.visibility(path, log_output_records=2)
+        self.assertFalse(outcome["correctness_passed"])
+        self.assertEqual(outcome["output_records"], 1)
+        self.assertTrue(any("日志" in error for error in outcome["correctness_detail"]))
+
+    def test_output_visibility_log_mismatch_blocks_even_when_golden_matches(self):
+        outcome = self.visibility(self.input, log_output_records=999)
+        self.assertFalse(outcome["correctness_passed"])
+        self.assertFalse(outcome["golden_verified"])
+        self.assertTrue(outcome["output_visibility"]["timed_out"])
+        self.assertEqual(outcome["output_records"], 2)
+
+    def test_output_visibility_changes_during_validation_cannot_be_accepted(self):
+        from unittest.mock import patch
+
+        from dj_benchmark.data import validate_output
+
+        path = self.root / "unstable.jsonl"
+        self.write(path, self.rows)
+
+        def mutate(*args, **kwargs):
+            outcome = validate_output(*args, **kwargs)
+            with path.open("a") as stream:
+                stream.write("\n")
+            return outcome
+
+        with patch("dj_benchmark.data.validate_output", side_effect=mutate):
+            outcome = self.visibility(path)
+        self.assertFalse(outcome["correctness_passed"])
+        self.assertTrue(any("元数据变化" in error for error in outcome["correctness_detail"]))
+
+    def test_output_visibility_first_scan_interruption_is_recorded_without_fabricated_hash(self):
+        from unittest.mock import patch
+
+        from dj_benchmark.execution import DeadlineExceeded
+
+        with patch("dj_benchmark.data.validate_output", side_effect=DeadlineExceeded("扫描到期")):
+            with self.assertRaises(DeadlineExceeded):
+                self.visibility(self.input)
+        evidence = [json.loads(line) for line in (self.root / "output_visibility.jsonl").read_text().splitlines()]
+        self.assertEqual([entry["event"] for entry in evidence], ["started", "snapshot", "interrupted"])
+        self.assertEqual(len(evidence[-1]["before"]["files"]), 1)
+        self.assertIsNone(evidence[-1]["output_hash"])
+        self.assertIsNone(evidence[-1]["output_records"])
+        self.assertIn("DeadlineExceeded", evidence[-1]["error"])
+
+    def test_output_visibility_post_snapshot_failure_retains_completed_hash_and_rows(self):
+        from unittest.mock import patch
+
+        from dj_benchmark.data import data_files
+
+        validated = [False]
+
+        def digest(*args, **kwargs):
+            validated[0] = True
+            return {
+                "output_records": 2,
+                "output_hash": "a" * 64,
+                "correctness_passed": True,
+                "golden_verified": True,
+                "semantic_verified": True,
+                "correctness_detail": ["校验通过"],
+            }
+
+        def files(path):
+            if validated[0]:
+                raise OSError("后置清单读取失败")
+            return data_files(path)
+
+        with (
+            patch("dj_benchmark.data.validate_output", side_effect=digest),
+            patch("dj_benchmark.data.data_files", side_effect=files),
+        ):
+            outcome = self.visibility(self.input)
+        self.assertFalse(outcome["correctness_passed"])
+        evidence = [json.loads(line) for line in (self.root / "output_visibility.jsonl").read_text().splitlines()]
+        completed = next(entry for entry in evidence if entry["event"] == "finished")
+        self.assertEqual(completed["output_records"], 2)
+        self.assertEqual(completed["output_hash"], "a" * 64)
+        self.assertFalse(completed["accepted"])
+        self.assertIn("OSError", completed["error"])
+
+    def test_output_visibility_deadline_propagates_and_disabled_mode_is_one_scan(self):
+        from unittest.mock import patch
+
+        from dj_benchmark.data import build_manifest, validate_output, validate_visible_output
+        from dj_benchmark.execution import DeadlineExceeded
+
+        path = self.root / "incomplete.jsonl"
+        self.write(path, self.rows[:1])
+        stopped = [False]
+
+        def check():
+            if stopped[0]:
+                raise DeadlineExceeded("全局截止")
+
+        with self.assertRaises(DeadlineExceeded):
+            self.visibility(path, on_sleep=lambda: stopped.__setitem__(0, True), check=check)
+        self.assertTrue((self.root / "output_visibility.jsonl").exists())
+        with patch("dj_benchmark.data.validate_output", wraps=validate_output) as validate:
+            outcome = validate_visible_output(path, build_manifest(self.input), {"kind": "mapper"}, self.root)
+        self.assertEqual(validate.call_count, 1)
+        self.assertNotIn("output_visibility", outcome)
+        self.assertFalse(outcome["correctness_passed"])
 
     def test_canonical_hash_sort_projection_and_floats(self):
         from dj_benchmark.data import build_manifest, validate_output

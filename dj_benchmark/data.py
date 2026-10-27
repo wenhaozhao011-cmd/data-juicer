@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import sqlite3
+import time
 from pathlib import Path
 
 from .config import ConfigError, _keys, _number, canonical, fingerprint
@@ -605,6 +606,132 @@ def validate_output(path, input_manifest, validation, run_dir, check=lambda: Non
 
     with tempfile.TemporaryDirectory(prefix="dj-validation-", dir=scratch_dir) as scratch:
         return _validate_output(path, input_manifest, validation, run_dir, Path(scratch), check)
+
+
+def validate_visible_output(
+    path,
+    input_manifest,
+    validation,
+    run_dir,
+    check=lambda: None,
+    scratch_dir=None,
+    timeout_s=0,
+    poll_s=2,
+    log_output_records=None,
+):
+    """共享挂载可见性延迟时重做完整校验；只限制重试窗口，单次扫描仍受全局截止保护。"""
+    if not timeout_s:
+        return validate_output(path, input_manifest, validation, run_dir, check, scratch_dir)
+    from .execution import DeadlineExceeded
+
+    validate_rules(validation)
+    _number(timeout_s, "output_visibility_timeout_s", 0)
+    _number(poll_s, "output_visibility_poll_s", 0.01)
+    started = time.monotonic()
+    evidence = Path(run_dir) / "output_visibility.jsonl"
+    attempt = 0
+
+    def finish(outcome, passed):
+        if not passed:
+            outcome["correctness_passed"] = outcome["golden_verified"] = outcome["semantic_verified"] = False
+            outcome["correctness_detail"].append("导出可见性重试窗口耗尽；保留失败，不放宽正确性规则")
+        outcome["output_visibility"] = {
+            "attempts": attempt,
+            "elapsed_s": time.monotonic() - started,
+            "timeout_s": timeout_s,
+            "poll_s": poll_s,
+            "timed_out": not passed,
+            "evidence": str(evidence),
+            "scope": (
+                "post_process_validation_not_operator_timing; full_validation_each_attempt; "
+                "metadata_stability_not_content_proof"
+            ),
+        }
+        return outcome
+
+    def snapshot():
+        check()
+        root = Path(path)
+        if not root.exists():
+            return {"exists": False, "files": []}
+        files = []
+        for source in data_files(root):
+            check()
+            stat = source.stat()
+            files.append({"path": str(source), "bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns})
+        return {"exists": True, "files": files}
+
+    def write_evidence(event, accepted=False, matches_log=None):
+        entry = {
+            "event": event,
+            "attempt": attempt,
+            "observed_at": time.time(),
+            "elapsed_s": time.monotonic() - started,
+            "before": before,
+            "after": after,
+            "error": error,
+            "output_records": outcome.get("output_records"),
+            "output_hash": outcome.get("output_hash"),
+            "correctness_passed": outcome.get("correctness_passed"),
+            "correctness_detail": outcome["correctness_detail"],
+            "matches_export_log": matches_log,
+            "accepted": accepted,
+        }
+        with evidence.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            stream.flush()
+
+    while True:
+        check()
+        attempt += 1
+        before = after = None
+        error = None
+        outcome = {
+            "correctness_passed": False,
+            "golden_verified": False,
+            "semantic_verified": False,
+            "correctness_detail": [],
+        }
+        write_evidence("started")
+        try:
+            before = snapshot()
+            write_evidence("snapshot")
+            if not before["exists"]:
+                raise FileNotFoundError(f"导出路径尚不可见：{path}")
+            outcome = validate_output(path, input_manifest, validation, run_dir, check, scratch_dir)
+            after = snapshot()
+            if before != after:
+                outcome["correctness_passed"] = outcome["golden_verified"] = outcome["semantic_verified"] = False
+                outcome["correctness_detail"].append("校验期间输出文件集合或元数据变化；不能证明读取了完整稳定输出")
+        except (DeadlineExceeded, KeyboardInterrupt) as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            outcome["correctness_passed"] = outcome["golden_verified"] = outcome["semantic_verified"] = False
+            outcome["correctness_detail"].append(error)
+            try:
+                write_evidence("interrupted")
+            except OSError:
+                # 不能因为审计文件写入失败吞掉硬截止；started/snapshot 记录仍可供核查。
+                pass
+            raise
+        except (OSError, ConfigError, json.JSONDecodeError, UnicodeError) as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            outcome["correctness_passed"] = outcome["golden_verified"] = outcome["semantic_verified"] = False
+            outcome["correctness_detail"].append(error)
+        matches_log = log_output_records is None or outcome.get("output_records") == log_output_records
+        if not matches_log:
+            outcome["correctness_detail"].append("实际可读行数与导出日志不符；不能以日志替代输出校验")
+        passed = outcome.get("correctness_passed") is True and matches_log and before == after and after is not None
+        elapsed = time.monotonic() - started
+        write_evidence("finished", passed, matches_log)
+        if passed or elapsed >= timeout_s:
+            return finish(outcome, passed)
+        until = min(started + timeout_s, time.monotonic() + poll_s)
+        while time.monotonic() < until:
+            check()
+            time.sleep(min(0.25, max(0, until - time.monotonic())))
+        # 等待消耗了剩余窗口时不得再启动一次完整扫描。
+        if time.monotonic() - started >= timeout_s:
+            return finish(outcome, False)
 
 
 def _validate_output(path, input_manifest, validation, run_dir, scratch, check):
