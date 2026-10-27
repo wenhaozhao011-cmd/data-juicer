@@ -719,6 +719,38 @@ class DataTest(unittest.TestCase):
         self.assertFalse(result["semantic_verified"])
         self.assertIn("黄金文件 Hash 与固定 expected_hash 不一致", result["correctness_detail"])
 
+    def test_validation_sqlite_is_local_ephemeral_and_hash_unchanged(self):
+        from unittest import mock
+
+        from dj_benchmark.data import build_manifest, output_digest, validate_output
+        from dj_benchmark.execution import DeadlineExceeded
+
+        scratch = self.root / "owned-local-temp"
+        scratch.mkdir()
+        rules = {"kind": "mapper", "id_key": "id", "golden": str(self.input)}
+        manifest = build_manifest(self.input)
+        expected = output_digest(self.input, rules, self.root / "pin.sqlite")["output_hash"]
+        with mock.patch("dj_benchmark.data.output_digest", wraps=output_digest) as digest:
+            outcome = validate_output(self.input, manifest, rules, self.root, scratch_dir=scratch)
+        self.assertTrue(outcome["correctness_passed"])
+        self.assertEqual(outcome["output_hash"], expected)
+        self.assertEqual(len(digest.call_args_list), 2)
+        for call in digest.call_args_list:
+            database = Path(call.args[2])
+            self.assertTrue(database.is_relative_to(scratch))
+            self.assertFalse(database.exists())
+        self.assertEqual(list(scratch.iterdir()), [])
+        self.assertFalse((self.root / "validation.sqlite").exists())
+
+        # 截止/异常同样释放派生数据库；输入和输出始终保留。
+        def stop():
+            raise DeadlineExceeded("测试截止")
+
+        with self.assertRaises(DeadlineExceeded):
+            validate_output(self.input, manifest, rules, self.root, stop, scratch_dir=scratch)
+        self.assertEqual(list(scratch.iterdir()), [])
+        self.assertTrue(self.input.exists())
+
     def test_canonical_hash_sort_projection_and_floats(self):
         from dj_benchmark.data import build_manifest, validate_output
 

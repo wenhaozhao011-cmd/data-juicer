@@ -549,7 +549,11 @@ def run_once(group, execution, statistics, run_dir, budget, repeat_index=0, warm
             result["warnings"].append("仅终止本机 driver，不能证明 Ray 远端任务已停止")
         if result["status"] == "success":
             budget.check()
-            result.update(validate_output(recipe["export_path"], manifest, group["validation"], run_dir, budget.check))
+            result.update(
+                validate_output(
+                    recipe["export_path"], manifest, group["validation"], run_dir, budget.check, scratch_dir=temp_dir
+                )
+            )
             integrity_errors = verify_manifest(manifest, budget.check)
             result["input_unchanged"] = not integrity_errors
             result["warnings"].extend(integrity_errors)

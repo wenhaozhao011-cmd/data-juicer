@@ -599,9 +599,18 @@ def output_digest(path, validation, scratch, check=lambda: None):
     return {"output_records": count, "output_hash": digest.hexdigest(), "errors": failures}
 
 
-def validate_output(path, input_manifest, validation, run_dir, check=lambda: None):
+def validate_output(path, input_manifest, validation, run_dir, check=lambda: None, scratch_dir=None):
+    """排序/成员关系数据库只放本地临时目录；共享 S3 挂载不保证 SQLite 的锁与随机写语义。"""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="dj-validation-", dir=scratch_dir) as scratch:
+        return _validate_output(path, input_manifest, validation, run_dir, Path(scratch), check)
+
+
+def _validate_output(path, input_manifest, validation, run_dir, scratch, check):
     validate_rules(validation)
-    outcome = output_digest(path, validation, Path(run_dir) / "validation.sqlite", check)
+    outcome = output_digest(path, validation, scratch / "validation.sqlite", check)
+    outcome["validation_storage_scope"] = "local_ephemeral_sqlite; inputs_outputs_and_hashes_retained"
     errors = outcome.pop("errors")
     actual, total = outcome["output_records"], input_manifest.get("input_records")
     kind = validation.get("kind")
@@ -625,20 +634,20 @@ def validate_output(path, input_manifest, validation, run_dir, check=lambda: Non
             errors.append(f"输出记录数不满足 {key}={validation[key]}")
     expected_hash = validation.get("expected_hash")
     if validation.get("golden"):
-        gold = output_digest(validation["golden"], validation, Path(run_dir) / "golden.sqlite", check)
+        gold = output_digest(validation["golden"], validation, scratch / "golden.sqlite", check)
         if expected_hash and expected_hash != gold["output_hash"]:
             errors.append("黄金文件 Hash 与固定 expected_hash 不一致")
         expected_hash = expected_hash or gold["output_hash"]
         errors.extend(f"黄金结果：{error}" for error in gold["errors"])
     if kind == "noop" and not expected_hash:
-        gold = output_digest(input_manifest["path"], validation, Path(run_dir) / "input.sqlite", check)
+        gold = output_digest(input_manifest["path"], validation, scratch / "input.sqlite", check)
         expected_hash = gold["output_hash"]
         errors.extend(gold["errors"])
     if expected_hash and expected_hash != outcome["output_hash"]:
         errors.append("规范化输出 Hash 与黄金结果不一致")
     unique_fields = validation.get("unique_fields")
     if unique_fields:
-        connection = sqlite3.connect(Path(run_dir) / "uniqueness.sqlite")
+        connection = sqlite3.connect(scratch / "uniqueness.sqlite")
         try:
             connection.execute("CREATE TABLE IF NOT EXISTS entries (value TEXT PRIMARY KEY)")
             connection.execute("DELETE FROM entries")
@@ -678,10 +687,10 @@ def validate_output(path, input_manifest, validation, run_dir, check=lambda: Non
         if not selector_validated:
             errors.append("频次选择结果未恰好保留所选字段值的全部输入记录")
     if kind in ("filter", "deduplicator", "selector"):
-        errors.extend(validate_record_subset(path, input_manifest, validation, run_dir, check))
+        errors.extend(validate_record_subset(path, input_manifest, validation, scratch, check))
     semantic, duplicate_recall = False, None
     if validation.get("filter_reference") or validation.get("duplicate_pairs"):
-        semantic, duplicate_recall, detail = validate_membership(path, input_manifest, validation, run_dir, check)
+        semantic, duplicate_recall, detail = validate_membership(path, input_manifest, validation, scratch, check)
         errors.extend(detail)
     artifact_files = []
     for row in records(path, check) if validation.get("artifact_fields") else ():
