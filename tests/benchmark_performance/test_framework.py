@@ -2322,6 +2322,463 @@ print('[1/1] OP [fake_mapper] Done in 31.000s. Left 1 samples.')
         self.assertFalse(report["groups"][0]["stability"]["duration_achieved"])
         self.assertFalse(report["passed"])
 
+    def _identity_source(self):
+        folder = self.root / "identity-source" / "dj_benchmark"
+        folder.mkdir(parents=True)
+        source = folder / "resources.py"
+        source.write_text("# 原始源码\n", encoding="utf-8")
+        return source
+
+    def test_actual_source_change_during_process_aborts_without_retry_and_keeps_evidence(self):
+        from unittest.mock import patch
+
+        from dj_benchmark.report import write_reports
+        from dj_benchmark.runner import run_suite
+
+        source = self._identity_source()
+        self.fake.write_text(self.fake.read_text() + f"\npathlib.Path({str(source)!r}).write_text('# 已变化')\n")
+        self.config["execution"].update(warmups=0, repeats=3, retries=2, fail_fast=False)
+        suite = self.suite()
+        with patch("dj_benchmark.resources.__file__", str(source)):
+            self.assertEqual(run_suite(suite), 1)
+            with self.assertRaisesRegex(ConfigError, "漂移"):
+                run_suite(suite, resume=True)
+        root = Path(suite["output_dir"])
+        paths = list(root.glob("runs/*/result.json"))
+        self.assertEqual(len(paths), 1)
+        row = json.loads(paths[0].read_text())
+        self.assertEqual(row["status"], "identity_drift")
+        self.assertFalse(row["valid"])
+        self.assertFalse(row["source_environment_unchanged"])
+        self.assertTrue((paths[0].parent / "console.log").exists())
+        self.assertTrue((paths[0].parent / "output" / "data.jsonl").exists())
+        self.assertTrue((paths[0].parent / "cache").exists())
+        checks = [json.loads(line) for line in (paths[0].parent / "identity_checks.jsonl").read_text().splitlines()]
+        self.assertEqual(checks[-1]["phase"], "after_process")
+        self.assertIn("source_sha256", checks[-1]["changed_fields"])
+        report = write_reports(root)
+        self.assertFalse(report["passed"])
+        self.assertTrue(report["identity_drift"])
+        self.assertTrue(any("禁止正式聚合" in reason for reason in report["groups"][0]["exclusion_reasons"]))
+
+    def test_source_change_by_setup_prevents_operator_launch(self):
+        import sys
+        from unittest.mock import patch
+
+        from dj_benchmark.runner import run_suite
+
+        source = self._identity_source()
+        self.config["execution"].update(
+            warmups=0,
+            repeats=2,
+            before_run=[
+                sys.executable,
+                "-c",
+                f"from pathlib import Path; Path({str(source)!r}).write_text('# setup改变源码')",
+            ],
+        )
+        suite = self.suite()
+        with patch("dj_benchmark.resources.__file__", str(source)):
+            self.assertEqual(run_suite(suite), 1)
+        path = next(Path(suite["output_dir"]).glob("runs/*/result.json"))
+        self.assertEqual(json.loads(path.read_text())["status"], "identity_drift")
+        self.assertTrue((path.parent / "before_run.log").exists())
+        self.assertFalse((path.parent / "console.log").exists())
+
+    def test_coordinator_drift_between_slots_preserves_prior_result_and_blocks_resume(self):
+        from unittest.mock import patch
+
+        from dj_benchmark.runner import check_environment_identity, run_suite
+
+        source = self._identity_source()
+        self.config["execution"].update(warmups=1, repeats=2, retries=2, fail_fast=False)
+        suite = self.suite()
+        calls = []
+
+        def check(*args, **kwargs):
+            if args[4] == "coordinator_before_run":
+                calls.append(args[4])
+                if len(calls) == 2:
+                    source.write_text("# 下一槽位前漂移")
+            return check_environment_identity(*args, **kwargs)
+
+        with (
+            patch("dj_benchmark.resources.__file__", str(source)),
+            patch("dj_benchmark.runner.check_environment_identity", side_effect=check),
+        ):
+            self.assertEqual(run_suite(suite), 1)
+        root = Path(suite["output_dir"])
+        rows = [json.loads(path.read_text()) for path in root.glob("runs/*/result.json")]
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]["valid"])
+        self.assertTrue(rows[0]["is_warmup"])
+        self.assertTrue((root / "identity_drift.json").exists())
+        checks = [json.loads(line) for line in (root / "identity_checks.jsonl").read_text().splitlines()]
+        self.assertEqual(checks[-1]["phase"], "coordinator_before_run")
+        self.assertFalse(checks[-1]["passed"])
+
+    def test_identity_read_failure_after_process_is_not_treated_as_unchanged(self):
+        from unittest.mock import patch
+
+        from dj_benchmark.runner import environment_info, run_suite
+
+        changed = self.root / "identity-unreadable"
+        self.fake.write_text(self.fake.read_text() + f"\npathlib.Path({str(changed)!r}).touch()\n")
+        self.config["execution"].update(warmups=0, repeats=2, retries=2, fail_fast=False)
+        suite = self.suite()
+
+        def detect(*args, **kwargs):
+            if changed.exists():
+                raise OSError("源码暂时不可读")
+            return environment_info(*args, **kwargs)
+
+        with patch("dj_benchmark.runner.environment_info", side_effect=detect):
+            self.assertEqual(run_suite(suite), 1)
+        root = Path(suite["output_dir"])
+        path = next(root.glob("runs/*/result.json"))
+        row = json.loads(path.read_text())
+        self.assertEqual(row["status"], "identity_drift")
+        self.assertFalse(row["valid"])
+        self.assertIn("不可读", row["error"])
+        self.assertTrue((root / "identity_drift.json").exists())
+
+    def test_fault_source_drift_prevents_checkpoint_recovery_launch(self):
+        from unittest.mock import patch
+
+        from dj_benchmark.runner import inject_fault, run_suite
+
+        source = self._identity_source()
+        self._fault_fake()
+        self.config["execution"]["warmups"] = 0
+        self.config["recipe"]["use_checkpoint"] = True
+        self.config["fault"] = {"signal": "SIGINT", "after_s": 0.5, "require_checkpoint_resume": True}
+        suite = self.suite()
+
+        def inject(*args, **kwargs):
+            row = inject_fault(*args, **kwargs)
+            source.write_text("# 故障后恢复前漂移")
+            return row
+
+        with (
+            patch("dj_benchmark.resources.__file__", str(source)),
+            patch("dj_benchmark.runner.inject_fault", side_effect=inject),
+        ):
+            self.assertEqual(run_suite(suite), 1)
+        path = next(Path(suite["output_dir"]).glob("runs/*/result.json"))
+        row = json.loads(path.read_text())
+        self.assertEqual(row["status"], "identity_drift")
+        self.assertTrue(row["fault"]["cleanup_confirmed"])
+        self.assertTrue((path.parent / "fault_console.log").exists())
+        self.assertFalse((path.parent / "console.log").exists())
+
+    def test_remote_environment_is_separately_pinned_and_drift_stops_new_submissions(self):
+        from unittest.mock import patch
+
+        from dj_benchmark.execution import atomic_json
+        from dj_benchmark.runner import environment_identity, environment_info, run_suite
+
+        self.config["execution"].update(
+            backend="ray_jobs",
+            warmups=1,
+            repeats=2,
+            retries=2,
+            fail_fast=False,
+            ray_jobs={"address": "http://cluster:8265", "shared_root": str(self.root)},
+        )
+        suite = self.suite()
+        remote = environment_info(self.root)
+        remote.update(source_root="/remote/frozen-source", packages={"ray": "remote-version"})
+        calls = []
+
+        def run(group, execution, statistics, run_dir, budget, index, warmup, attempt):
+            calls.append(copy.deepcopy(execution.get("_worker_environment")))
+            actual = copy.deepcopy(remote)
+            if len(calls) == 2:
+                actual["packages"]["ray"] = "different-version"
+            row = {
+                "run_id": run_dir.name,
+                "group_id": group["group_id"],
+                "status": "success",
+                "valid": True,
+                "baseline_eligible": False,
+                "repeat_index": index,
+                "is_warmup": warmup,
+                "cleanup_confirmed": True,
+                "environment": actual,
+                "source_environment_unchanged": True,
+            }
+            atomic_json(run_dir / "result.json", row)
+            return row
+
+        with patch("dj_benchmark.runner._remote_run", side_effect=run):
+            self.assertEqual(run_suite(suite), 1)
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(calls[0])
+        self.assertEqual(calls[1], environment_identity(remote))
+        rows = [json.loads(path.read_text()) for path in Path(suite["output_dir"]).glob("runs/*/result.json")]
+        self.assertEqual(sorted(row["status"] for row in rows), ["identity_drift", "success"])
+
+    def test_remote_worker_drift_flag_stops_even_when_job_status_is_failed(self):
+        from unittest.mock import patch
+
+        from dj_benchmark.execution import atomic_json
+        from dj_benchmark.runner import run_suite
+
+        self.config["execution"].update(
+            backend="ray_jobs",
+            warmups=0,
+            repeats=2,
+            retries=2,
+            fail_fast=False,
+            ray_jobs={"address": "http://cluster:8265", "shared_root": str(self.root)},
+        )
+        suite = self.suite()
+
+        def run(group, execution, statistics, run_dir, budget, index, warmup, attempt):
+            row = {
+                "run_id": run_dir.name,
+                "group_id": group["group_id"],
+                "status": "failed",
+                "valid": False,
+                "repeat_index": index,
+                "is_warmup": warmup,
+                "cleanup_confirmed": True,
+                "source_environment_unchanged": False,
+                "error": "远端身份漂移",
+            }
+            atomic_json(run_dir / "result.json", row)
+            return row
+
+        with patch("dj_benchmark.runner._remote_run", side_effect=run) as submit:
+            self.assertEqual(run_suite(suite), 1)
+        self.assertEqual(submit.call_count, 1)
+        self.assertTrue((Path(suite["output_dir"]) / "identity_drift.json").exists())
+
+    def test_initial_identity_read_failures_abort_instead_of_retrying(self):
+        from unittest.mock import patch
+
+        from dj_benchmark.runner import environment_info, run_suite
+
+        self.config["execution"].update(warmups=0, repeats=2, retries=2, fail_fast=False)
+        for target in (1, 4):
+            with self.subTest(call=target):
+                self.config["output_dir"] = str(self.root / f"initial-error-{target}")
+                suite = self.suite()
+                calls = []
+
+                def detect(*args, **kwargs):
+                    calls.append(1)
+                    if len(calls) == target:
+                        raise OSError("首次身份读取失败")
+                    return environment_info(*args, **kwargs)
+
+                with patch("dj_benchmark.runner.environment_info", side_effect=detect):
+                    self.assertEqual(run_suite(suite), 1)
+                root = Path(suite["output_dir"])
+                self.assertTrue((root / "identity_drift.json").exists())
+                paths = list(root.glob("runs/*/result.json"))
+                self.assertEqual(len(paths), 0 if target == 1 else 1)
+                if paths:
+                    self.assertEqual(json.loads(paths[0].read_text())["status"], "identity_drift")
+                    self.assertFalse((paths[0].parent / "console.log").exists())
+
+    def test_initial_native_library_read_failure_is_identity_drift(self):
+        from unittest.mock import patch
+
+        from dj_benchmark.runner import run_suite
+
+        self.config["execution"].update(warmups=0, repeats=2, retries=2, fail_fast=False)
+        suite = self.suite()
+        with patch("dj_benchmark.runner.native_library_info", side_effect=OSError("动态库不可读")):
+            self.assertEqual(run_suite(suite), 1)
+        root = Path(suite["output_dir"])
+        paths = list(root.glob("runs/*/result.json"))
+        self.assertEqual(len(paths), 1)
+        self.assertEqual(json.loads(paths[0].read_text())["status"], "identity_drift")
+        self.assertTrue((root / "identity_drift.json").exists())
+
+    def test_invalid_source_syntax_is_persisted_as_identity_drift(self):
+        from unittest.mock import patch
+
+        from dj_benchmark.runner import run_suite
+
+        source = self._identity_source()
+        package = source.parent.parent / "data_juicer"
+        package.mkdir()
+        init = package / "__init__.py"
+        init.write_text("__version__ = '1.0'\n")
+        self.fake.write_text(self.fake.read_text() + f"\npathlib.Path({str(init)!r}).write_text('invalid : :')\n")
+        self.config["execution"].update(warmups=0, repeats=2, retries=2, fail_fast=False)
+        suite = self.suite()
+        with patch("dj_benchmark.resources.__file__", str(source)):
+            self.assertEqual(run_suite(suite), 1)
+        root = Path(suite["output_dir"])
+        path = next(root.glob("runs/*/result.json"))
+        self.assertEqual(json.loads(path.read_text())["status"], "identity_drift")
+        checks = [json.loads(line) for line in (path.parent / "identity_checks.jsonl").read_text().splitlines()]
+        self.assertIn("SyntaxError", checks[-1]["error"])
+        self.assertFalse(checks[-1]["passed"])
+        self.assertTrue((root / "identity_drift.json").exists())
+
+    def test_failed_remote_first_run_still_pins_identity_before_preparation(self):
+        from unittest.mock import patch
+
+        from dj_benchmark.runner import environment_info, prepare_manifest, run_once, run_suite
+
+        self.config["execution"].update(
+            backend="ray_jobs",
+            warmups=1,
+            repeats=2,
+            retries=2,
+            fail_fast=False,
+            ray_jobs={"address": "http://cluster:8265", "shared_root": str(self.root)},
+        )
+        suite = self.suite()
+        remote = environment_info(self.root)
+        remote.update(source_root="/remote/frozen-source", packages={"ray": "A"})
+        submissions = []
+
+        def run(group, execution, statistics, run_dir, budget, index, warmup, attempt):
+            submissions.append(copy.deepcopy(execution.get("_worker_environment")))
+            current = copy.deepcopy(remote)
+            if len(submissions) > 1:
+                current["packages"]["ray"] = "B"
+            child = {**execution, "backend": "local", "ray_trace_by_coordinator": True}
+
+            def manifest(*args):
+                if len(submissions) == 1:
+                    raise OSError("测量准备失败但身份已读到")
+                return prepare_manifest(*args)
+
+            with (
+                patch("dj_benchmark.runner.environment_info", return_value=current),
+                patch("dj_benchmark.runner.prepare_manifest", side_effect=manifest),
+            ):
+                return run_once(group, child, statistics, run_dir, budget, index, warmup, attempt)
+
+        with patch("dj_benchmark.runner._remote_run", side_effect=run):
+            self.assertEqual(run_suite(suite), 1)
+        self.assertEqual(len(submissions), 2)
+        self.assertEqual(submissions[1]["packages"], {"ray": "A"})
+        root = Path(suite["output_dir"])
+        self.assertEqual(
+            json.loads((root / "execution_environment_binding.json").read_text())["packages"], {"ray": "A"}
+        )
+        rows = [json.loads(path.read_text()) for path in root.glob("runs/*/result.json")]
+        self.assertEqual(sorted(row["status"] for row in rows), ["failed", "identity_drift"])
+        self.assertTrue((root / "identity_drift.json").exists())
+
+    def test_coordinator_worker_anchor_write_failure_aborts_without_retry(self):
+        from unittest.mock import patch
+
+        from dj_benchmark.execution import atomic_json
+        from dj_benchmark.runner import environment_info, run_suite
+
+        self.config["execution"].update(
+            backend="ray_jobs",
+            warmups=0,
+            repeats=2,
+            retries=2,
+            fail_fast=False,
+            ray_jobs={"address": "http://cluster:8265", "shared_root": str(self.root)},
+        )
+        suite = self.suite()
+        remote = environment_info(self.root)
+
+        def run(group, execution, statistics, run_dir, budget, index, warmup, attempt):
+            row = {
+                "run_id": run_dir.name,
+                "group_id": group["group_id"],
+                "status": "failed",
+                "valid": False,
+                "baseline_eligible": False,
+                "repeat_index": index,
+                "is_warmup": warmup,
+                "cleanup_confirmed": True,
+                "environment": remote,
+                "execution_environment_identity": remote,
+            }
+            atomic_json(run_dir / "result.json", row)
+            return row
+
+        def write(path, value):
+            if Path(path).name == "execution_environment_binding.json":
+                raise OSError("协调端锚点不可写")
+            return atomic_json(path, value)
+
+        with (
+            patch("dj_benchmark.runner._remote_run", side_effect=run) as submit,
+            patch("dj_benchmark.runner.atomic_json", side_effect=write),
+        ):
+            self.assertEqual(run_suite(suite), 1)
+        self.assertEqual(submit.call_count, 1)
+        root = Path(suite["output_dir"])
+        self.assertTrue((root / "identity_drift.json").exists())
+        row = json.loads(next(root.glob("runs/*/result.json")).read_text())
+        self.assertEqual(row["status"], "identity_drift")
+        self.assertFalse(row["source_environment_unchanged"])
+
+    def test_actual_explicit_media_library_change_aborts_and_keeps_evidence(self):
+        from dj_benchmark.runner import run_suite
+
+        folder = self.root / "media-libraries"
+        folder.mkdir()
+        library = folder / "libavutil-test.dylib"
+        library.write_bytes(b"initial media library")
+        self.fake.write_text(self.fake.read_text() + f"\npathlib.Path({str(library)!r}).write_bytes(b'changed')\n")
+        self.config["execution"].update(
+            warmups=0,
+            repeats=2,
+            retries=2,
+            fail_fast=False,
+            env={"DYLD_LIBRARY_PATH": str(folder), "LD_LIBRARY_PATH": str(folder)},
+        )
+        suite = self.suite()
+        self.assertEqual(run_suite(suite), 1)
+        root = Path(suite["output_dir"])
+        paths = list(root.glob("runs/*/result.json"))
+        self.assertEqual(len(paths), 1)
+        row = json.loads(paths[0].read_text())
+        self.assertEqual(row["status"], "identity_drift")
+        events = [json.loads(line) for line in (paths[0].parent / "identity_checks.jsonl").read_text().splitlines()]
+        self.assertEqual(events[-1]["changed_fields"], ["native_libraries"])
+        self.assertEqual(events[-1]["phase"], "after_process")
+        self.assertTrue((paths[0].parent / "output" / "data.jsonl").exists())
+        self.assertTrue((paths[0].parent / "cache").exists())
+
+    def test_identity_checks_ignore_load_and_fail_closed_without_input_scans(self):
+        from unittest.mock import patch
+
+        from dj_benchmark.execution import Budget, DeadlineExceeded
+        from dj_benchmark.runner import (
+            SourceEnvironmentDrift,
+            check_environment_identity,
+            environment_identity,
+            environment_info,
+        )
+
+        before = environment_info(self.root)
+        expected = environment_identity(before)
+        after = {**before, "background_load": [99], "disk_free_bytes": 1, "cpu_frequency_mhz": 1}
+        execution = {"cwd": str(self.root)}
+        path = self.root / "checks.jsonl"
+        with (
+            patch("dj_benchmark.runner.prepare_manifest", side_effect=AssertionError("身份检查不得扫描输入")),
+            patch("dj_benchmark.runner.environment_info", return_value=after),
+        ):
+            self.assertEqual(check_environment_identity(expected, execution, Budget(), path, "same"), expected)
+        for changed in (
+            {"source_sha256": None},
+            {"packages": {"ray": "other"}},
+            {"git_dirty": None},
+            {"lockfiles": {}},
+        ):
+            with self.subTest(changed=changed), self.assertRaises(SourceEnvironmentDrift):
+                check_environment_identity(expected, execution, Budget(), path, "changed", actual={**before, **changed})
+        with patch("dj_benchmark.runner.environment_info", side_effect=DeadlineExceeded("硬截止")):
+            with self.assertRaises(DeadlineExceeded):
+                check_environment_identity(expected, execution, Budget(), path, "deadline")
+
     def test_manual_workload_override_is_traceable_not_measured(self):
         from dj_benchmark.runner import run_suite
 
@@ -2773,6 +3230,37 @@ class ReportTest(unittest.TestCase):
                 }
             )
         return suite, rows
+
+    def test_suite_drift_marker_blocks_current_and_baseline_report_even_with_complete_slots(self):
+        from dj_benchmark.execution import atomic_json
+        from dj_benchmark.report import write_reports
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2]) as folder:
+            suite, rows = self.rows()
+            roots = [Path(folder) / name for name in ("current", "baseline")]
+            for root in roots:
+                root.mkdir()
+                atomic_json(root / "suite.json", suite)
+                for row in rows:
+                    run = root / "runs" / row["run_id"]
+                    run.mkdir(parents=True)
+                    atomic_json(run / "result.json", row)
+            self.assertTrue(write_reports(roots[0])["passed"])
+            for marker in ('{"error":"漂移"}', "{broken"):
+                (roots[1] / "identity_drift.json").write_text(marker)
+                report = write_reports(roots[0], baseline=roots[1])
+                self.assertFalse(report["passed"])
+                self.assertEqual(report["groups"][0]["regression"]["status"], "incomparable_or_ineligible")
+            (roots[0] / "identity_drift.json").write_text('{"error":"漂移"}')
+            report = write_reports(roots[0])
+            self.assertFalse(report["passed"])
+            self.assertFalse(report["groups"][0]["baseline_eligible"])
+            self.assertEqual(report["groups"][0]["n_valid"], 5)
+            self.assertTrue(any("禁止正式聚合" in reason for reason in report["groups"][0]["exclusion_reasons"]))
+            page = (roots[0] / "report.html").read_text()
+            self.assertIn("源码 / 环境身份异常：套件已停止", page)
+            self.assertIn("href='identity_drift.json'", page)
+            self.assertIn("href='identity_checks.jsonl'", page)
 
     def test_implementation_status_preserves_ray_mapping_and_unknowns(self):
         from dj_benchmark.report import implementation_summary

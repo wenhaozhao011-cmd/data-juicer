@@ -476,6 +476,10 @@ def aggregate(results, suite, check=lambda: None):
         ]
         primary = "op_time_s" if group["level"] in ("L1", "L2") else "wall_time_s"
         exclusions = sorted({reason for row in valid for reason in row.get("baseline_exclusion_reasons", [])})
+        if suite.get("_identity_drift") or any(
+            row.get("status") == "identity_drift" or row.get("source_environment_unchanged") is False for row in rows
+        ):
+            exclusions.append("套件已检测到源码或环境漂移，禁止正式聚合和回归比较")
         planned_repeats = suite.get("execution", {}).get("repeats", settings["min_repeats"])
         planned_warmups = suite.get("execution", {}).get("warmups", 1)
         valid_warmups = {
@@ -720,10 +724,21 @@ def _read_results(root, check=lambda: None):
     return results, errors
 
 
+def _read_suite(root):
+    suite = json.loads((root / "suite.json").read_text(encoding="utf-8"))
+    drift_path = root / "identity_drift.json"
+    if drift_path.exists():
+        try:
+            suite["_identity_drift"] = json.loads(drift_path.read_text(encoding="utf-8")) or {"detected": True}
+        except (OSError, ValueError):
+            suite["_identity_drift"] = {"error": "漂移标记不可读；不能当作无漂移"}
+    return suite
+
+
 def write_reports(root, baseline=None, check=lambda: None):
     check()
     root = Path(root)
-    suite = json.loads((root / "suite.json").read_text(encoding="utf-8"))
+    suite = _read_suite(root)
     results, errors = _read_results(root, check)
     groups = aggregate(results, suite, check)
     equivalence = annotate_comparisons(groups)
@@ -731,7 +746,7 @@ def write_reports(root, baseline=None, check=lambda: None):
         baseline_root = Path(baseline)
         old_results, baseline_errors = _read_results(baseline_root, check)
         errors.extend(baseline_errors)
-        old_suite = json.loads((baseline_root / "suite.json").read_text(encoding="utf-8"))
+        old_suite = _read_suite(baseline_root)
         old_groups = aggregate(old_results, old_suite, check)
         annotate_comparisons(old_groups)
         old = defaultdict(list)
@@ -777,6 +792,7 @@ def write_reports(root, baseline=None, check=lambda: None):
         "scaling": scaling_curves(groups),
         "equivalence": equivalence,
         "read_errors": errors,
+        "identity_drift": suite.get("_identity_drift"),
         "totals": {
             "runs": len(results),
             "groups": len(groups),
@@ -801,7 +817,9 @@ def write_reports(root, baseline=None, check=lambda: None):
             "磁盘为结果所在文件系统；空闲空间变化是末次减首次，不能归因为本轮写出量；清理字节数是逻辑大小",
             "运行失败/无效率含正式重试，不是记录级错误率；Ray Beta 对应算子可能采用不同算法，输出等价性须单独验证",
             "记录级错误数、未预计算的 token/像素/媒体时长保持 null",
-            "单进程常驻漂移只覆盖本机受测进程树；有日志阶段标记时只取算子处理窗口，否则去掉前 20%/后 10%；内存优先用不含文件映射页的私有内存（macOS phys_footprint / Linux RSS-shared）",
+            "源码/环境漂移检查位于套件逐轮及受测运行边界，不是持续监控；第三方包绑定版本，媒体库只 Hash 显式搜索路径，无法保证发现边界间改变后又恢复的瞬态漂移",
+            "单进程常驻漂移只覆盖本机受测进程树；有日志阶段标记时只取算子处理窗口，否则去掉前 20%/后 10%；"
+            "内存优先用不含文件映射页的私有内存（macOS phys_footprint / Linux RSS-shared）",
         ],
     }
     check()
@@ -817,6 +835,7 @@ def write_reports(root, baseline=None, check=lambda: None):
         "status",
         "valid",
         "baseline_eligible",
+        "source_environment_unchanged",
         "requested_np",
         "effective_np",
         "wall_time_s",
@@ -988,6 +1007,15 @@ summary{cursor:pointer;color:#2164a8;padding:8px 0}details{margin-top:10px}
         "<p><a href='aggregate.json'>聚合 JSON</a> · <a href='summary.json'>原始结果</a> · "
         "<a href='summary.csv'>下载 CSV</a> · <a href='suite.json'>展开配置</a></p></header><main><div class='kpis'>",
     ]
+    if report.get("identity_drift"):
+        page.append(
+            "</div><section><h2>源码 / 环境身份异常：套件已停止</h2>"
+            "<p>保留原始测量，但整个套件禁止正式聚合、恢复及回归比较。请使用新结果目录重新运行。</p>"
+            "<p><a href='identity_drift.json'>异常标记</a> · "
+            "<a href='identity_checks.jsonl'>协调端逐轮身份检查</a></p><pre>"
+            + _text(report["identity_drift"])
+            + "</pre></section><div class='kpis'>"
+        )
     for label, value in [
         ("参数组合", totals["groups"]),
         ("运行次数（含预热）", totals["runs"]),
@@ -1235,6 +1263,11 @@ summary{cursor:pointer;color:#2164a8;padding:8px 0}details{margin-top:10px}
                 f"<a href='{prefix}/result.json'>结果</a> · <a href='{prefix}/console.log'>日志</a> · "
                 f"<a href='{prefix}/resources.jsonl'>资源采样</a></li>"
             )
+            if row.get("identity_checks_path"):
+                page.append(
+                    f"<li><a href='{prefix}/identity_checks.jsonl'>受测运行身份检查</a> · "
+                    f"源码 / 环境边界验证：{_text(row.get('source_environment_unchanged'))}</li>"
+                )
             if row.get("directory_cleanup"):
                 cleanup = row["directory_cleanup"]
                 page.append(

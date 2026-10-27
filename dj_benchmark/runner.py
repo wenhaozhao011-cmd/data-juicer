@@ -142,8 +142,78 @@ def validation_identity(validation, check=lambda: None):
     return fingerprint({"normalization_version": 2, "rules": rules})
 
 
+class SourceEnvironmentDrift(ConfigError):
+    pass
+
+
+def environment_identity(info):
+    """只绑定稳定的执行身份，不把负载、磁盘余量或机型采样混入漂移判断。"""
+    keys = (
+        "git_commit",
+        "git_dirty",
+        "source_sha256",
+        "source_root",
+        "source_hash_scope",
+        "lockfiles",
+        "packages",
+        "python",
+        "dj_version",
+        "git_identity_scope",
+    )
+    identity = {key: copy.deepcopy(info.get(key)) for key in keys}
+    if "native_libraries" in info:
+        identity["native_libraries"] = copy.deepcopy(info["native_libraries"])
+    return identity
+
+
+def check_environment_identity(expected, execution, budget, path, phase, actual=None, native_env=None, captured=None):
+    """在边界处重新 Hash 源码及已声明动态库；不扫描输入/黄金数据，不补造缺失身份。"""
+    event = {
+        "phase": phase,
+        "captured_at": time.time(),
+        "expected": expected,
+        "scope": "boundary_source_hash_package_versions_explicit_media_libraries_not_continuous_monitor",
+    }
+    error = None
+    try:
+        detected = actual if actual is not None else environment_info(execution["cwd"], budget.check)
+        if native_env is not None:
+            detected = {**detected, "native_libraries": native_library_info(native_env, budget.check, execution["cwd"])}
+        identity = environment_identity(detected)
+        changed = [
+            key
+            for key in set(expected or {}) | set(identity)
+            if expected is not None and expected.get(key) != identity.get(key)
+        ]
+        if (
+            not identity.get("source_sha256")
+            or not identity.get("python")
+            or not isinstance(identity.get("packages"), dict)
+        ):
+            error = "源码或环境身份缺失，无法证明未漂移"
+        elif changed:
+            error = "源码或环境身份漂移：" + ", ".join(sorted(changed))
+        event.update(actual=identity, changed_fields=sorted(changed), passed=error is None)
+        if captured is not None:
+            captured.update(detected)
+    except (OSError, ValueError, KeyError, TypeError, SyntaxError) as exc:
+        error = f"源码或环境身份读取失败：{type(exc).__name__}: {exc}"
+        event.update(actual=None, passed=False)
+    event["error"] = error
+    try:
+        with Path(path).open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n")
+    except OSError as exc:
+        raise SourceEnvironmentDrift(f"身份校验证据写入失败：{exc}") from exc
+    if error:
+        raise SourceEnvironmentDrift(error)
+    return identity
+
+
 def _gates(result, group, statistics):
     reasons = []
+    if result.get("source_environment_unchanged") is False:
+        reasons.append("源码或环境在运行边界发生漂移或身份不可读")
     if result["status"] != "success":
         reasons.append("进程未成功完成")
     if result.get("correctness_passed") is not True:
@@ -249,6 +319,8 @@ def _gates(result, group, statistics):
         baseline.append("模型或词表未锁定文件 Hash 或 revision")
     if result.get("process_environment_verified") is not True:
         baseline.append("受测入口解释器与环境采集解释器未证实一致")
+    if result.get("source_environment_unchanged") is not True:
+        baseline.append("源码或环境身份未完成运行边界前后验证")
     if not result.get("validation_identity") or result.get("validation_unchanged") is not True:
         baseline.append("正确性参考身份未完成前后验证")
     gpu_requested = any(
@@ -394,17 +466,50 @@ def run_once(group, execution, statistics, run_dir, budget, repeat_index=0, warm
                 }
                 runtime["env_vars"] = {**runtime.get("env_vars", {}), **propagated}
                 params["runtime_env"] = runtime
+        identity_path = run_dir / "identity_checks.jsonl"
+        result["identity_checks_path"] = str(identity_path)
+        detected = {}
+        # 协调端与远端可以使用不同安装环境；远端绑定自己的首轮身份，不套用协调端的包版本或路径。
+        expected = execution.get("_worker_environment")
+        worker_binding_path = execution.get("_worker_binding_path")
+        if worker_binding_path and Path(worker_binding_path).exists():
+            try:
+                saved = json.loads(Path(worker_binding_path).read_text(encoding="utf-8"))
+                if not isinstance(saved, dict) or (expected is not None and expected != saved):
+                    raise ValueError("持久身份锚点与提交身份不一致")
+                expected = saved
+            except (OSError, ValueError) as exc:
+                raise SourceEnvironmentDrift(f"受测端身份锚点不可读或不一致：{exc}") from exc
+        initial_identity = check_environment_identity(
+            expected, execution, budget, identity_path, "run_preparation", native_env=env, captured=detected
+        )
         result["environment"] = {
             **group["environment"],
-            **environment_info(execution["cwd"], budget.check),
+            **detected,
             "declared": group["environment"],
             "page_cache_state": execution["page_cache_state"],
             "page_cache_state_source": (
                 "declared_with_before_run_hook" if execution["before_run"] else "declared_not_measured"
             ),
             "offline_requested": execution["offline"],
-            "native_libraries": native_library_info(env, budget.check, execution["cwd"]),
         }
+        # 首次采集成功就固定锚点；输入准备/setup/校验失败不能让下一轮重新选择身份。
+        result["execution_environment_identity"] = initial_identity
+        if worker_binding_path and not Path(worker_binding_path).exists():
+            try:
+                atomic_json(Path(worker_binding_path), initial_identity)
+            except OSError as exc:
+                raise SourceEnvironmentDrift(f"受测端身份锚点写入失败：{exc}") from exc
+        atomic_json(run_dir / "result.json", result)
+        if execution.get("_suite_environment") and not execution.get("ray_trace_by_coordinator"):
+            check_environment_identity(
+                execution["_suite_environment"],
+                execution,
+                budget,
+                identity_path,
+                "local_suite_binding",
+                actual={k: v for k, v in result["environment"].items() if k != "native_libraries"},
+            )
         import shutil
 
         executable = shutil.which(execution["command"][0])
@@ -463,6 +568,7 @@ def run_once(group, execution, statistics, run_dir, budget, repeat_index=0, warm
         if recipe.get("debug"):
             command.append("--debug")
         result["command"] = command
+        check_environment_identity(initial_identity, execution, budget, identity_path, "before_launch", native_env=env)
         result["status"] = "running"
         atomic_json(run_dir / "result.json", result)
         fault = None if warmup else group.get("fault")
@@ -475,6 +581,9 @@ def run_once(group, execution, statistics, run_dir, budget, repeat_index=0, warm
                 result["cleanup_confirmed"] = False
                 raise ConfigError("故障阶段进程清理未确认，不启动恢复运行")
             atomic_json(run_dir / "result.json", result)
+            check_environment_identity(
+                initial_identity, execution, budget, identity_path, "before_fault_recovery", native_env=env
+            )
         ray_sampler, sampler_stopped = None, True
         if ray_client:
             ray_sampler = RayWorkerSampler(
@@ -530,6 +639,7 @@ def run_once(group, execution, statistics, run_dir, budget, repeat_index=0, warm
         if result["status"] in ("deadline", "interrupted"):
             return result
         budget.check(execution["cleanup_grace_s"])
+        check_environment_identity(initial_identity, execution, budget, identity_path, "after_process", native_env=env)
         prior_warnings = result["warnings"]
         result.update(collect_metrics(run_dir, metrics_recipe, budget.check))
         result["warnings"] = prior_warnings + result["warnings"]
@@ -578,6 +688,10 @@ def run_once(group, execution, statistics, run_dir, budget, repeat_index=0, warm
         result["end_to_end_throughput"] = throughput(manifest, result.get("wall_time_s") if succeeded else None)
         duration, probe = result.get("op_time_s"), result.get("model_load_probe_s")
         result["op_time_minus_probe_estimate_s"] = max(0, duration - probe) if duration and probe else None
+        check_environment_identity(
+            initial_identity, execution, budget, identity_path, "after_validation", native_env=env
+        )
+        result["source_environment_unchanged"] = True
         _gates(result, group, statistics)
         result["directory_cleanup"] = {
             "policy": execution.get("cleanup_success", "scratch"),
@@ -597,6 +711,14 @@ def run_once(group, execution, statistics, run_dir, budget, repeat_index=0, warm
                 result["valid"] = result["baseline_eligible"] = False
                 result["invalid_reasons"].extend(cleaned["errors"])
                 result["baseline_exclusion_reasons"].extend(cleaned["errors"])
+    except SourceEnvironmentDrift as exc:
+        result.update(
+            status="identity_drift",
+            error=str(exc),
+            valid=False,
+            baseline_eligible=False,
+            source_environment_unchanged=False,
+        )
     except DeadlineExceeded as exc:
         result.update(status="deadline", error=str(exc), valid=False, baseline_eligible=False)
     except KeyboardInterrupt:
@@ -823,8 +945,9 @@ def suite_lock(root):
 
 
 def suite_binding(suite, budget):
-    detected = environment_info(suite["execution"]["cwd"], budget.check)
-    identity = {key: detected.get(key) for key in ("git_commit", "source_sha256", "lockfiles", "packages", "python")}
+    identity = check_environment_identity(
+        None, suite["execution"], budget, Path(suite["output_dir"]) / "identity_checks.jsonl", "suite_initial"
+    )
     groups = {}
     for group in suite["groups"]:
         budget.check()
@@ -866,6 +989,8 @@ def run_suite(suite, resume=False, budget=None):
             else execution["cleanup_grace_s"]
         )
         with suite_lock(root), deadline_guard(budget, reserve):
+            if (root / "identity_drift.json").exists():
+                raise ConfigError("旧套件已检测到源码或环境漂移，不能恢复；保留证据并使用新目录")
             suite_path = root / "suite.json"
             if suite_path.exists():
                 previous = json.loads(suite_path.read_text(encoding="utf-8"))
@@ -899,6 +1024,21 @@ def run_suite(suite, resume=False, budget=None):
                 raise ConfigError("旧结果缺少恢复身份校验，必须使用新目录")
             else:
                 atomic_json(binding_path, binding)
+            if any(r.get("status") == "identity_drift" for r in existing):
+                raise ConfigError("旧套件已检测到源码或环境漂移，不能恢复；保留证据并使用新目录")
+            identity_path = root / "identity_checks.jsonl"
+            execution["_suite_environment"] = binding["environment"]
+            check_environment_identity(binding["environment"], execution, budget, identity_path, "suite_start")
+            worker_binding_path = root / "execution_environment_binding.json"
+            execution["_worker_binding_path"] = str(worker_binding_path)
+            if worker_binding_path.exists():
+                try:
+                    saved = json.loads(worker_binding_path.read_text(encoding="utf-8"))
+                    if not isinstance(saved, dict) or not saved.get("source_sha256"):
+                        raise ValueError("缺少有效源码身份")
+                    execution["_worker_environment"] = saved
+                except (OSError, ValueError) as exc:
+                    raise SourceEnvironmentDrift(f"受测端身份锚点不可读：{exc}") from exc
             completed = {
                 (r["group_id"], r["is_warmup"], r["repeat_index"])
                 for r in existing
@@ -911,6 +1051,9 @@ def run_suite(suite, resume=False, budget=None):
                 budget.check(execution["cleanup_grace_s"])
                 if run_count >= execution["max_runs"]:
                     raise RunLimitExceeded
+                check_environment_identity(
+                    binding["environment"], execution, budget, identity_path, "coordinator_before_run"
+                )
                 run_count += 1
                 run_dir = root / "runs" / f"{group['name']}-{uuid.uuid4().hex[:16]}"
                 run_dir.mkdir(parents=True)
@@ -919,8 +1062,49 @@ def run_suite(suite, resume=False, budget=None):
                     flush=True,
                 )
                 if execution["backend"] == "ray_jobs":
-                    return _remote_run(group, execution, suite["statistics"], run_dir, budget, index, warmup, attempt)
-                return run_once(group, execution, suite["statistics"], run_dir, budget, index, warmup, attempt)
+                    result = _remote_run(group, execution, suite["statistics"], run_dir, budget, index, warmup, attempt)
+                else:
+                    result = run_once(group, execution, suite["statistics"], run_dir, budget, index, warmup, attempt)
+                if result.get("status") in ("deadline", "interrupted", "stop_unconfirmed"):
+                    return result
+                try:
+                    check_environment_identity(
+                        binding["environment"], execution, budget, identity_path, "coordinator_after_run"
+                    )
+                    if result.get("status") == "identity_drift" or result.get("source_environment_unchanged") is False:
+                        raise SourceEnvironmentDrift(result.get("error", "受测端身份漂移"))
+                    worker_identity = result.get("execution_environment_identity")
+                    if worker_identity is None and result.get("source_environment_unchanged") is True:
+                        worker_identity = environment_identity(result["environment"])
+                    if worker_identity is not None:
+                        if execution.get("_worker_environment") is not None:
+                            check_environment_identity(
+                                execution["_worker_environment"],
+                                execution,
+                                budget,
+                                identity_path,
+                                "execution_environment_binding",
+                                actual=result["environment"],
+                            )
+                        else:
+                            try:
+                                atomic_json(worker_binding_path, worker_identity)
+                            except OSError as exc:
+                                raise SourceEnvironmentDrift(f"协调端受测身份锚点写入失败：{exc}") from exc
+                            execution["_worker_environment"] = worker_identity
+                except SourceEnvironmentDrift as exc:
+                    result.update(
+                        status="identity_drift",
+                        valid=False,
+                        baseline_eligible=False,
+                        source_environment_unchanged=False,
+                        error=str(exc),
+                    )
+                    result.setdefault("invalid_reasons", []).append(str(exc))
+                    result.setdefault("baseline_exclusion_reasons", []).append(str(exc))
+                    atomic_json(run_dir / "result.json", result)
+                    raise
+                return result
 
             groups = list(suite["groups"])
             if execution["shuffle"]:
@@ -984,6 +1168,18 @@ def run_suite(suite, resume=False, budget=None):
                         if not result.get("valid") or result.get("cleanup_confirmed") is False:
                             return 1
             return exit_code
+    except SourceEnvironmentDrift as exc:
+        atomic_json(
+            root / "identity_drift.json",
+            {
+                "detected_at": time.time(),
+                "error": str(exc),
+                "evidence": str(root / "identity_checks.jsonl"),
+                "scope": "suite_aborted_keep_original_evidence_no_resume_or_formal_aggregation",
+            },
+        )
+        print(f"{exc}；停止本套件，不重试或继续混合身份。", flush=True)
+        return 1
     except RunLimitExceeded:
         print("已达到 max_runs 上限；停止新增运行，未达到的持续时长仍判为未完成。", flush=True)
         return 1
