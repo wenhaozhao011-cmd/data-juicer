@@ -19,7 +19,7 @@ from pathlib import Path
 
 import yaml
 
-from .config import ConfigError, fingerprint, render_recipe
+from .config import ConfigError, DiskCapacityShortfall, fingerprint, render_recipe
 from .data import (
     build_manifest,
     data_files,
@@ -144,6 +144,50 @@ def validation_identity(validation, check=lambda: None):
 
 class SourceEnvironmentDrift(ConfigError):
     pass
+
+
+def capacity_check(paths, execution, phase, check=lambda: None):
+    """显式最低空闲字节门；默认关闭。启发式预检，不声称空间预留或准确峰值估算，
+    也不保证后续不会写满；同盘路径返回同一设备的真实空闲量。"""
+    import psutil
+
+    minimum = execution.get("min_free_bytes") or 0
+    if not minimum:
+        return None
+    observed = {"phase": phase, "min_free_bytes": minimum, "paths": []}
+    for label, path in paths:
+        check()
+        # 路径可能尚未创建（如本轮 output 目录）；用最近存在祖先定位真实设备。
+        probe, missing = Path(path), []
+        while not probe.exists():
+            missing.append(probe)
+            if probe.parent == probe:
+                break
+            probe = probe.parent
+        try:
+            usage = psutil.disk_usage(str(probe))
+        except OSError as exc:
+            raise DiskCapacityShortfall(f"{phase} 前磁盘容量不可读（{label}）：{exc}") from exc
+        observed["paths"].append(
+            {
+                "path": str(path),
+                "device_path": str(probe),
+                "device_of_missing_suffix": [str(item) for item in reversed(missing)],
+                "free_bytes": usage.free,
+                "total_bytes": usage.total,
+            }
+        )
+        if usage.free < minimum:
+            raise DiskCapacityShortfall(
+                f"{phase} 前磁盘空闲不足（{label}）：{usage.free} < {minimum} 字节，路径 {path}"
+            )
+    return observed
+
+
+def capacity_paths(recipe, run_dir, temp_dir):
+    """输出、校验 SQLite 所在 scratch 与结果目录分别观察；不把输出盘容量当作临时盘容量。"""
+    output = Path(recipe["export_path"]).parent
+    return [("output", output), ("scratch", Path(temp_dir)), ("results", Path(run_dir))]
 
 
 def environment_identity(info):
@@ -438,6 +482,18 @@ def run_once(group, execution, statistics, run_dir, budget, repeat_index=0, warm
         recipe = render_recipe(group, run_dir, temp_dir)
         result["recipe"] = recipe
         Path(recipe["work_dir"]).mkdir(parents=True, exist_ok=True)
+        result["capacity_checks"] = checks = []
+
+        def gate(phase):
+            try:
+                observed = capacity_check(capacity_paths(recipe, run_dir, temp_dir), execution, phase, budget.check)
+            except DiskCapacityShortfall as exc:
+                checks.append({"phase": phase, "error": str(exc)})
+                raise
+            if observed:
+                checks.append(observed)
+
+        gate("launch")
         env = run_environment(execution, run_dir, temp_dir)
         for op in recipe["process"]:
             params = next(iter(op.values()))
@@ -659,6 +715,7 @@ def run_once(group, execution, statistics, run_dir, budget, repeat_index=0, warm
             result["warnings"].append("仅终止本机 driver，不能证明 Ray 远端任务已停止")
         if result["status"] == "success":
             budget.check()
+            gate("validation")
             result.update(
                 validate_visible_output(
                     recipe["export_path"],

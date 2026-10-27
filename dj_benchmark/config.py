@@ -21,6 +21,10 @@ class ConfigError(ValueError):
     pass
 
 
+class DiskCapacityShortfall(RuntimeError):
+    """磁盘空闲不足或校验 SQLite 空间耗尽；不是可见性延迟，不进入可见性重试。"""
+
+
 class UniqueLoader(yaml.SafeLoader):
     pass
 
@@ -244,6 +248,7 @@ def load_suite(path, overrides=None):
             "model_probe_command": [],
             "ray_topology_address": None,
             "temp_root": "/tmp" if sys.platform == "darwin" else tempfile.gettempdir(),
+            "min_free_bytes": 0,
             "ray_jobs": {},
         },
         raw.get("execution", {}),
@@ -276,6 +281,7 @@ def load_suite(path, overrides=None):
             "model_probe_command",
             "ray_topology_address",
             "temp_root",
+            "min_free_bytes",
             "soak_duration_s",
             "resident_duration_s",
             "cleanup_success",
@@ -286,7 +292,7 @@ def load_suite(path, overrides=None):
         raise ConfigError("execution.backend 仅支持 local / ray_jobs")
     if execution["cleanup_success"] not in ("none", "scratch", "scratch_and_artifacts"):
         raise ConfigError("cleanup_success 仅支持 none / scratch / scratch_and_artifacts；失败运行始终保留")
-    for key in ("warmups", "retries", "seed"):
+    for key in ("warmups", "retries", "seed", "min_free_bytes"):
         _number(execution[key], key, 0, True)
     for key in ("repeats", "max_runs"):
         _number(execution[key], key, 1, True)

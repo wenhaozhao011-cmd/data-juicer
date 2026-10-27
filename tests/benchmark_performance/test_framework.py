@@ -4107,5 +4107,175 @@ class CoverageTest(unittest.TestCase):
         self.assertIn("Pipeline、L4、故障与预热不能补单算子覆盖", html)
 
 
+class CapacityTest(unittest.TestCase):
+    """磁盘容量门：默认关闭不改变旧合同；开启后预检不足时启动/校验前明败。"""
+
+    def setUp(self):
+        import sys
+
+        self.temp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2])
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.input = self.root / "input.jsonl"
+        self.input.write_text('{"id":1,"text":"a"}\n', encoding="utf-8")
+        self.fake = self.root / "fake.py"
+        self.fake.write_text(
+            """import argparse, pathlib, shutil, yaml
+parser = argparse.ArgumentParser()
+parser.add_argument('--config')
+parser.add_argument('--debug', action='store_true')
+args = parser.parse_args()
+cfg = yaml.safe_load(pathlib.Path(args.config).read_text())
+shutil.copyfile(cfg['dataset_path'], cfg['export_path'])
+print('Op [fake_mapper] running with number of procs:1')
+print('[1/1] OP [fake_mapper] Done in 31.000s. Left 1 samples.')
+""",
+            encoding="utf-8",
+        )
+        self.config = {
+            "name": "capacity-test",
+            "output_dir": str(self.root / "results"),
+            "recipe": {"dataset_path": str(self.input), "process": [{"fake_mapper": {}}]},
+            "execution": {
+                "command": [sys.executable, str(self.fake)],
+                "warmups": 0,
+                "repeats": 1,
+                "gpu": False,
+                "timeout_s": 3,
+                "cleanup_grace_s": 0.1,
+                "temp_root": str(self.root),
+            },
+            "validation": {"kind": "mapper", "golden": str(self.input), "id_key": "id"},
+        }
+        self.path = self.root / "suite.yaml"
+
+    def suite(self):
+        self.path.write_text(yaml.safe_dump(self.config), encoding="utf-8")
+        return load_suite(self.path)
+
+    def test_config_default_off_and_strict_validation(self):
+        suite = self.suite()
+        self.assertEqual(suite["execution"]["min_free_bytes"], 0)
+        for value in (-1, True, "1", 1.5):
+            with self.subTest(value=value):
+                self.config["execution"]["min_free_bytes"] = value
+                with self.assertRaises(ConfigError):
+                    self.suite()
+        self.config["execution"]["min_free_bytes"] = 1024
+        self.assertEqual(self.suite()["execution"]["min_free_bytes"], 1024)
+
+    def test_capacity_check_observes_each_path_and_reads_real_device(self):
+        from dj_benchmark.config import DiskCapacityShortfall
+        from dj_benchmark.execution import Budget
+        from dj_benchmark.runner import capacity_check
+
+        execution = {"min_free_bytes": 1024}
+        observed = capacity_check(
+            [("output", self.root), ("scratch", self.root / "tmp")], execution, "launch", Budget().check
+        )
+        self.assertEqual([p["path"] for p in observed["paths"]], [str(self.root), str(self.root / "tmp")])
+        first = observed["paths"][0]
+        self.assertEqual(first["device_path"], str(self.root))
+        self.assertGreater(first["free_bytes"], 0)
+        self.assertGreater(first["total_bytes"], 0)
+        # 未创建的路径记录到最近存在祖先，不虚报独立设备；两次查询间空闲量可能自然变化。
+        second = observed["paths"][1]
+        self.assertEqual(second["device_path"], str(self.root))
+        self.assertEqual(second["device_of_missing_suffix"], [str(self.root / "tmp")])
+        self.assertGreater(second["free_bytes"], 0)
+        with self.assertRaisesRegex(DiskCapacityShortfall, "launch 前磁盘空闲不足（scratch）"):
+            capacity_check([("scratch", self.root)], {"min_free_bytes": 10**30}, "launch")
+        from unittest.mock import patch
+
+        with patch("psutil.disk_usage", side_effect=OSError("boom")):
+            with self.assertRaisesRegex(DiskCapacityShortfall, "容量不可读"):
+                capacity_check([("scratch", self.root)], execution, "validation")
+        self.assertIsNone(capacity_check([("output", self.root)], {}, "launch"))
+        self.assertIsNone(capacity_check([("output", self.root)], {"min_free_bytes": 0}, "launch"))
+
+    def test_launch_blocked_before_spawn_when_free_space_below_threshold(self):
+        from unittest.mock import patch
+
+        from dj_benchmark.execution import Budget
+        from dj_benchmark.runner import run_once
+
+        self.config["execution"]["min_free_bytes"] = 10**30
+        suite = self.suite()
+        run_dir = self.root / "blocked"
+        with patch("dj_benchmark.runner.run_command") as spawn:
+            result = run_once(suite["groups"][0], suite["execution"], suite["statistics"], run_dir, Budget())
+        spawn.assert_not_called()
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("launch 前磁盘空闲不足", result["error"])
+        self.assertFalse(result["valid"])
+        self.assertFalse(result["baseline_eligible"])
+        self.assertEqual([c["phase"] for c in result["capacity_checks"]], ["launch"])
+        self.assertIn("launch 前磁盘空闲不足", result["capacity_checks"][0]["error"])
+        persisted = json.loads((run_dir / "result.json").read_text())
+        self.assertIn("磁盘空闲不足", persisted["error"])
+
+    def test_adequate_threshold_records_launch_and_validation_phases(self):
+        from dj_benchmark.execution import Budget
+        from dj_benchmark.runner import run_once
+
+        self.config["execution"]["min_free_bytes"] = 1
+        suite = self.suite()
+        result = run_once(suite["groups"][0], suite["execution"], suite["statistics"], self.root / "ok", Budget())
+        self.assertEqual(result["status"], "success")
+        self.assertEqual([c["phase"] for c in result["capacity_checks"]], ["launch", "validation"])
+        labels = {p["path"] for c in result["capacity_checks"] for p in c["paths"]}
+        self.assertIn(str(self.root / "ok" / "output"), labels)
+
+    def test_sqlite_full_is_classified_and_other_errors_unchanged(self):
+        import sqlite3
+        from unittest.mock import patch
+
+        from dj_benchmark.config import DiskCapacityShortfall
+        from dj_benchmark.data import validate_output
+
+        with patch(
+            "dj_benchmark.data._validate_output",
+            side_effect=sqlite3.OperationalError("database or disk is full"),
+        ):
+            with self.assertRaisesRegex(DiskCapacityShortfall, "校验 SQLite 空间不足") as caught:
+                validate_output(
+                    self.input, None, {"kind": "mapper", "golden": str(self.input), "id_key": "id"}, self.root
+                )
+        self.assertIsInstance(caught.exception.__cause__, sqlite3.OperationalError)
+        with patch("dj_benchmark.data._validate_output", side_effect=sqlite3.OperationalError("no such table")):
+            with self.assertRaises(sqlite3.OperationalError):
+                validate_output(
+                    self.input, None, {"kind": "mapper", "golden": str(self.input), "id_key": "id"}, self.root
+                )
+
+    def test_visibility_retry_and_deadline_are_not_swallowed_by_capacity_errors(self):
+        from unittest.mock import patch
+
+        from dj_benchmark.config import DiskCapacityShortfall
+        from dj_benchmark.data import validate_visible_output
+        from dj_benchmark.execution import DeadlineExceeded
+
+        with patch("dj_benchmark.data.validate_output", side_effect=DiskCapacityShortfall("校验 SQLite 空间不足")):
+            with self.assertRaisesRegex(DiskCapacityShortfall, "空间不足"):
+                validate_visible_output(
+                    str(self.input),
+                    None,
+                    {"kind": "mapper", "golden": str(self.input), "id_key": "id"},
+                    self.root,
+                    timeout_s=30,
+                    poll_s=0.01,
+                )
+        with patch("dj_benchmark.data.validate_output", side_effect=DeadlineExceeded()):
+            with self.assertRaises(DeadlineExceeded):
+                validate_visible_output(
+                    str(self.input),
+                    None,
+                    {"kind": "mapper", "golden": str(self.input), "id_key": "id"},
+                    self.root,
+                    timeout_s=30,
+                    poll_s=0.01,
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

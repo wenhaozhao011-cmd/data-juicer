@@ -9,7 +9,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from .config import ConfigError, _keys, _number, canonical, fingerprint
+from .config import ConfigError, DiskCapacityShortfall, _keys, _number, canonical, fingerprint
 
 # 与核心 HashKeys 保持一致，但避免导入核心触发重型依赖加载。
 INTERNAL_HASH_FIELDS = [
@@ -604,8 +604,14 @@ def validate_output(path, input_manifest, validation, run_dir, check=lambda: Non
     """排序/成员关系数据库只放本地临时目录；共享 S3 挂载不保证 SQLite 的锁与随机写语义。"""
     import tempfile
 
-    with tempfile.TemporaryDirectory(prefix="dj-validation-", dir=scratch_dir) as scratch:
-        return _validate_output(path, input_manifest, validation, run_dir, Path(scratch), check)
+    try:
+        with tempfile.TemporaryDirectory(prefix="dj-validation-", dir=scratch_dir) as scratch:
+            return _validate_output(path, input_manifest, validation, run_dir, Path(scratch), check)
+    except sqlite3.OperationalError as exc:
+        # 空间耗尽单独分类，保留原始错误链；其余 SQLite 错误照原样上抛。
+        if "disk" in str(exc).lower() or "full" in str(exc).lower():
+            raise DiskCapacityShortfall(f"校验 SQLite 空间不足：{exc}") from exc
+        raise
 
 
 def validate_visible_output(
