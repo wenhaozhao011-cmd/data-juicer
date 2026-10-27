@@ -386,7 +386,7 @@ def _dispatch(args, parser):
     if args.action == "worker":
         from .runner import run_worker
 
-        return run_worker(args.payload)
+        return run_worker(args.payload_file)
     if args.action == "manifest":
         if not args.input or not args.output:
             parser.error("manifest 需要 --input 和 --output")
@@ -517,7 +517,7 @@ def main(argv=None):
     parser.add_argument("--executor", choices=["default", "ray", "both"], help="coverage 必需执行器，默认 both")
     parser.add_argument("--baseline", help="回归比较的历史结果目录")
     parser.add_argument("--strict", action="store_true", help="正式基线门未通过、不可比较或回退时返回非零")
-    parser.add_argument("--payload", help=argparse.SUPPRESS)
+    parser.add_argument("--payload-file", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     args._specified_options = {
         token.split("=", 1)[0] for token in (sys.argv[1:] if argv is None else argv) if token.startswith("-")

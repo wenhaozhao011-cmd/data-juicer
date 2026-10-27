@@ -4277,5 +4277,203 @@ print('[1/1] OP [fake_mapper] Done in 31.000s. Left 1 samples.')
                 )
 
 
+class CompatFixTest(unittest.TestCase):
+    """审核修复回归：payload 文件传输、POSIX 守卫、能力探测裁剪、媒体叶子类型、CV 补采样标注。"""
+
+    def setUp(self):
+        import sys
+
+        self.temp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2])
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.input = self.root / "input.jsonl"
+        self.input.write_text('{"id":1,"text":"a"}\n', encoding="utf-8")
+        self.fake = self.root / "fake.py"
+        self.fake.write_text(
+            """import argparse, pathlib, shutil, sys, yaml
+if '--help' in sys.argv:
+    print('  ARG:   --debug')
+    print('  ARG:   --config')
+    sys.exit(0)
+parser = argparse.ArgumentParser()
+parser.add_argument('--config')
+parser.add_argument('--debug', action='store_true')
+args = parser.parse_args()
+cfg = yaml.safe_load(pathlib.Path(args.config).read_text())
+shutil.copyfile(cfg['dataset_path'], cfg['export_path'])
+print('Op [fake_mapper] running with number of procs:1')
+print('[1/1] OP [fake_mapper] Done in 31.000s. Left 1 samples.')
+""",
+            encoding="utf-8",
+        )
+        self.config = {
+            "name": "compat-fix-test",
+            "output_dir": str(self.root / "results"),
+            "recipe": {"dataset_path": str(self.input), "process": [{"fake_mapper": {}}]},
+            "execution": {
+                "command": [sys.executable, str(self.fake)],
+                "warmups": 0,
+                "repeats": 1,
+                "gpu": False,
+                "timeout_s": 3,
+                "cleanup_grace_s": 0.1,
+                "temp_root": str(self.root),
+            },
+            "validation": {"kind": "mapper", "golden": str(self.input), "id_key": "id"},
+        }
+        self.path = self.root / "suite.yaml"
+
+    def suite(self):
+        self.path.write_text(yaml.safe_dump(self.config), encoding="utf-8")
+        return load_suite(self.path)
+
+    def test_prune_injected_options_only_touches_injected_keys_and_fails_safe(self):
+        from unittest.mock import patch
+
+        from dj_benchmark.compat import prune_injected_options
+
+        recipe = {"process": [], "user_key": 1, "debug": True, "use_dag": False, "keep_stats_in_res_ds": True}
+        with patch("dj_benchmark.compat.accepted_options", return_value=frozenset({"debug", "process"})):
+            dropped, source = prune_injected_options(recipe, ["python", "-m", "x"])
+        self.assertEqual(dropped, ["use_dag", "keep_stats_in_res_ds"])
+        self.assertEqual(source, "process_data --help")
+        self.assertNotIn("use_dag", recipe)
+        self.assertIn("debug", recipe)
+        self.assertIn("user_key", recipe)
+        # 探测不可用时保守保留全部键。
+        with patch("dj_benchmark.compat.accepted_options", return_value=None):
+            dropped, source = prune_injected_options(recipe, ["python", "-m", "x"])
+        self.assertEqual((dropped, source), ([], None))
+
+    def test_run_once_records_compat_assumptions_for_probed_dj(self):
+        from dj_benchmark.execution import Budget
+        from dj_benchmark.runner import run_once
+
+        suite = self.suite()
+        result = run_once(suite["groups"][0], suite["execution"], suite["statistics"], self.root / "probed", Budget())
+        self.assertEqual(result["status"], "success")
+        self.assertIn("compat_assumptions", result)
+        self.assertIn("use_dag", result["compat_assumptions"]["dropped_keys"])
+        self.assertNotIn("debug", result["compat_assumptions"]["dropped_keys"])
+        self.assertNotIn("use_dag", result["recipe"])
+        self.assertIn("debug", result["recipe"])
+
+    def test_run_once_keeps_all_keys_when_probe_unavailable(self):
+        from dj_benchmark.execution import Budget
+        from dj_benchmark.runner import run_once
+
+        self.fake.write_text("""import argparse, pathlib, shutil, yaml
+parser = argparse.ArgumentParser()
+parser.add_argument('--config')
+parser.add_argument('--debug', action='store_true')
+args = parser.parse_args()
+cfg = yaml.safe_load(pathlib.Path(args.config).read_text())
+shutil.copyfile(cfg['dataset_path'], cfg['export_path'])
+print('Op [fake_mapper] running with number of procs:1')
+print('[1/1] OP [fake_mapper] Done in 31.000s. Left 1 samples.')
+""")
+        suite = self.suite()
+        result = run_once(suite["groups"][0], suite["execution"], suite["statistics"], self.root / "noprobes", Budget())
+        self.assertEqual(result["status"], "success")
+        self.assertNotIn("compat_assumptions", result)
+        self.assertIn("use_dag", result["recipe"])
+
+    def test_ray_payload_is_shared_file_not_argument(self):
+        import inspect
+        import sys
+
+        from dj_benchmark import runner
+
+        self.assertNotIn("--payload\n", inspect.getsource(runner._remote_run))
+        source = inspect.getsource(runner._remote_run)
+        self.assertIn("worker_payload.json", source)
+        self.assertIn("--payload-file", source)
+        # run_worker 接受文件路径并校验 shared_token。
+        run_dir = self.root / "remote-run"
+        run_dir.mkdir()
+        (run_dir / "shared_token").write_text("tok", encoding="utf-8")
+        (run_dir / "worker_payload.json").write_text(
+            json.dumps(
+                {
+                    "run_dir": str(run_dir),
+                    "token": "tok",
+                    "execution": {
+                        "deadline": None,
+                        "command": [sys.executable, "-m", "data_juicer.tools.process_data"],
+                        "cleanup_grace_s": 0.1,
+                    },
+                    "statistics": {},
+                    "group": {},
+                    "repeat_index": 0,
+                    "warmup": False,
+                    "attempt": 0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        from unittest.mock import patch
+
+        with patch("dj_benchmark.runner.run_once", return_value={"valid": True}) as once:
+            self.assertEqual(runner.run_worker(str(run_dir / "worker_payload.json")), 0)
+        once.assert_called_once()
+        with self.assertRaisesRegex(ConfigError, "无法读取共享 payload"):
+            runner.run_worker(str(self.root / "missing.json"))
+
+    def test_suite_lock_rejects_non_posix(self):
+        from unittest.mock import patch
+
+        from dj_benchmark.runner import suite_lock
+
+        with patch("dj_benchmark.runner.os.name", "nt"):
+            with self.assertRaisesRegex(ConfigError, "仅支持 POSIX"):
+                with suite_lock(self.root):
+                    pass
+
+    def test_high_cv_rerun_records_final_cv_warning(self):
+        from dj_benchmark.report import write_reports
+        from dj_benchmark.runner import run_suite
+
+        counter = self.root / "count"
+        counter.write_text("0", encoding="utf-8")
+        self.fake.write_text(f"""import argparse, pathlib, shutil, yaml
+parser = argparse.ArgumentParser()
+parser.add_argument('--config')
+parser.add_argument('--debug', action='store_true')
+args = parser.parse_args()
+cfg = yaml.safe_load(pathlib.Path(args.config).read_text())
+shutil.copyfile(cfg['dataset_path'], cfg['export_path'])
+c = pathlib.Path({str(counter)!r})
+n = int(c.read_text())
+c.write_text(str(n + 1))
+print('Op [fake_mapper] running with number of procs:1')
+print('[1/1] OP [fake_mapper] Done in %.3fs. Left 1 samples.' % (31.0 * (n + 1)))
+""")
+        self.config["execution"].update(warmups=0, repeats=2)
+        suite = self.suite()
+        self.assertEqual(run_suite(suite), 0)
+        root = Path(suite["output_dir"])
+        warnings = [
+            w for path in root.glob("runs/*/result.json") for w in json.loads(path.read_text()).get("warnings", [])
+        ]
+        self.assertTrue(any("高 CV 触发补采样" in w and "最终 CV" in w for w in warnings))
+        write_reports(root)
+
+    def test_validate_record_subset_reports_non_path_media_leaf(self):
+        from dj_benchmark.data import validate_record_subset
+
+        media = self.root / "media"
+        media.mkdir()
+        source = self.root / "src.jsonl"
+        source.write_text('{"id":1,"text":"a","images":["p.png"]}\n', encoding="utf-8")
+        output = self.root / "out.jsonl"
+        output.write_text('{"id":1,"text":"a","images":[7]}\n', encoding="utf-8")
+        manifest = {"path": str(source), "media_root": str(media), "media_keys": {"image": ["images"]}}
+        validation = {"kind": "mapper", "id_key": "id"}
+        errors = validate_record_subset(str(output), manifest, validation, self.root, lambda: None)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("非路径标量", errors[0])
+        self.assertIn("images", errors[0])
+
+
 if __name__ == "__main__":
     unittest.main()

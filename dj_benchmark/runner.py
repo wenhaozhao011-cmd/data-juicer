@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import contextlib
 import copy
 import json
@@ -20,6 +19,7 @@ from pathlib import Path
 import yaml
 
 from .config import ConfigError, DiskCapacityShortfall, fingerprint, render_recipe
+from .compat import prune_injected_options
 from .data import (
     build_manifest,
     data_files,
@@ -287,7 +287,7 @@ def _gates(result, group, statistics):
         if mismatch:
             reasons.append("算子请求并发与生效并发不一致或缺失（融合组按成员最小值核验）")
     if (
-        recipe["auto_op_parallelism"]
+        recipe.get("auto_op_parallelism")
         or recipe.get("adaptive_batch_size")
         or recipe.get("elastic_juicer_adaptive_batching")
     ):
@@ -480,6 +480,10 @@ def run_once(group, execution, statistics, run_dir, budget, repeat_index=0, warm
                 {"run_id": run_dir.name, "token": ownership_token, "path": str(directory)},
             )
         recipe = render_recipe(group, run_dir, temp_dir)
+        # 按目标 DJ 实际接受的选项裁剪框架注入键；探测失败保守保留。不参与 suite_hash。
+        dropped, probe = prune_injected_options(recipe, execution["command"])
+        if dropped:
+            result["compat_assumptions"] = {"dropped_keys": dropped, "detected_by": probe}
         result["recipe"] = recipe
         Path(recipe["work_dir"]).mkdir(parents=True, exist_ok=True)
         result["capacity_checks"] = checks = []
@@ -832,8 +836,18 @@ def _remote_run(group, execution, statistics, run_dir, budget, index, warmup, at
         "attempt": attempt,
         "token": token,
     }
-    encoded = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
-    entrypoint = shlex.join([options.get("python", "python"), "-m", "dj_benchmark", "worker", "--payload", encoded])
+    # payload 走共享目录文件而非命令行参数：大套件会超出 Linux 单参数 128KB 上限。
+    atomic_json(run_dir / "worker_payload.json", payload)
+    entrypoint = shlex.join(
+        [
+            options.get("python", "python"),
+            "-m",
+            "dj_benchmark",
+            "worker",
+            "--payload-file",
+            str(run_dir / "worker_payload.json"),
+        ]
+    )
     remote = {"submission_id": submission, "address": options["address"], "state": "SUBMITTING", "stop": None}
     atomic_json(run_dir / "ray_job.json", remote)
     atomic_json(
@@ -950,8 +964,11 @@ def _remote_run(group, execution, statistics, run_dir, budget, index, warmup, at
     return result
 
 
-def run_worker(encoded):
-    payload = json.loads(base64.urlsafe_b64decode(encoded))
+def run_worker(payload_file):
+    try:
+        payload = json.loads(Path(payload_file).read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise ConfigError(f"远端无法读取共享 payload 文件：{exc}") from exc
     run_dir = Path(payload["run_dir"])
     if (run_dir / "shared_token").read_text(encoding="utf-8") != payload["token"]:
         raise ConfigError("远端与协调端共享目录验证失败")
@@ -988,6 +1005,8 @@ def run_worker(encoded):
 
 @contextlib.contextmanager
 def suite_lock(root):
+    if os.name != "posix":
+        raise ConfigError("Runner 锁仅支持 POSIX 平台")
     import fcntl
 
     with (root / ".runner.lock").open("a+") as stream:
@@ -1194,18 +1213,32 @@ def run_suite(suite, resume=False, budget=None):
                     times = [r.get("op_time_s") or r.get("wall_time_s") for r in unique.values()]
                     cv = distribution(times).get("cv")
                     if cv is not None and cv > suite["statistics"]["max_cv"]:
+                        rerun_result = None
                         for index in range(execution["repeats"], 2 * execution["repeats"]):
                             if (group["group_id"], False, index) in completed:
                                 continue
-                            result = execute(group, index)
-                            group_results.append(result)
+                            rerun_result = execute(group, index)
+                            group_results.append(rerun_result)
                             if (
-                                result["status"] in ("deadline", "interrupted", "stop_unconfirmed")
-                                or result.get("cleanup_confirmed") is False
+                                rerun_result["status"] in ("deadline", "interrupted", "stop_unconfirmed")
+                                or rerun_result.get("cleanup_confirmed") is False
                             ):
                                 return 124
-                            if not result.get("valid"):
+                            if not rerun_result.get("valid"):
                                 exit_code = 1
+                        # 补采样后记录最终 CV 供审计；是否入基线仍由聚合层 CV 门统一裁决。
+                        rerun = {r["repeat_index"]: r for r in group_results if r.get("valid") and not r["is_warmup"]}
+                        final_cv = distribution(
+                            [r.get("op_time_s") or r.get("wall_time_s") for r in rerun.values()]
+                        ).get("cv")
+                        if rerun_result is not None and final_cv is not None:
+                            rerun_result.setdefault("warnings", []).append(
+                                f"高 CV 触发补采样，最终 CV={final_cv:.4f}（{'仍超过' if final_cv > suite['statistics']['max_cv'] else '不超过'} max_cv={suite['statistics']['max_cv']}）"
+                            )
+                            atomic_json(
+                                Path(suite["output_dir"]) / "runs" / rerun_result["run_id"] / "result.json",
+                                rerun_result,
+                            )
                 target = execution.get("soak_duration_s", 0)
                 if target:
                     from .report import stability_summary

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -905,6 +906,10 @@ def validate_record_subset(path, manifest, validation, run_dir, check):
                     def absolute(item):
                         if isinstance(item, list):
                             return [absolute(v) for v in item]
+                        if not isinstance(item, (str, os.PathLike)):
+                            raise ValueError(
+                                f"输出记录的媒体字段 {key} 含非路径标量（类型 {type(item).__name__}），无法做归属校验"
+                            )
                         p = Path(item)
                         return str((Path(manifest["media_root"]) / p).resolve())
 
@@ -914,12 +919,17 @@ def validate_record_subset(path, manifest, validation, run_dir, check):
     try:
         connection.execute("DROP TABLE IF EXISTS source")
         connection.execute("CREATE TABLE source (body TEXT PRIMARY KEY, n INTEGER)")
-        for row in records(manifest["path"], check):
-            connection.execute("INSERT INTO source VALUES (?, 1) ON CONFLICT(body) DO UPDATE SET n=n+1", (body(row),))
-        for row in records(path, check):
-            changed = connection.execute("UPDATE source SET n=n-1 WHERE body=? AND n>0", (body(row),)).rowcount
-            if not changed:
-                return ["输出记录内容不属于输入，或相同记录重复输出超过输入次数"]
+        try:
+            for row in records(manifest["path"], check):
+                connection.execute(
+                    "INSERT INTO source VALUES (?, 1) ON CONFLICT(body) DO UPDATE SET n=n+1", (body(row),)
+                )
+            for row in records(path, check):
+                changed = connection.execute("UPDATE source SET n=n-1 WHERE body=? AND n>0", (body(row),)).rowcount
+                if not changed:
+                    return ["输出记录内容不属于输入，或相同记录重复输出超过输入次数"]
+        except ValueError as exc:
+            return [str(exc)]
         return []
     finally:
         connection.close()

@@ -491,6 +491,8 @@ def load_suite(path, overrides=None):
             resolved.setdefault("auto_op_parallelism", False)
             resolved.setdefault("adaptive_batch_size", False)
             resolved.setdefault("use_cache", False)
+            # external-v3 测量合同前提：debug 供生效并发核验，keep_stats/keep_hashes 供正确性校验。
+            # 勿单独改动默认值：会改变 suite_hash 与历史基线口径；若必须改须 bump external-v4 并以 comparison_identity 区分。
             resolved.setdefault("debug", True)
             resolved.setdefault("skip_op_error", False)
             resolved.setdefault("op_fusion", False)
@@ -502,6 +504,7 @@ def load_suite(path, overrides=None):
             resolved.setdefault("use_dag", mode == "ray")
             resolved.setdefault("event_logging", {"enabled": True})
             resolved.setdefault("export_type", "jsonl")
+            # 同上：偏离 DJ 导出默认（false）是校验需要，改动须 bump external-v4。
             resolved.setdefault("keep_stats_in_res_ds", True)
             resolved.setdefault("keep_hashes_in_res_ds", True)
             controlled = any(k.split(".")[-1] in ("np", "num_proc", "concurrency", "batch_size") for k in matrix)
