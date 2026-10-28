@@ -4357,6 +4357,8 @@ print('[1/1] OP [fake_mapper] Done in 31.000s. Left 1 samples.')
         self.assertNotIn("debug", result["compat_assumptions"]["dropped_keys"])
         self.assertNotIn("use_dag", result["recipe"])
         self.assertIn("debug", result["recipe"])
+        # auto 开关被裁剪时，受控基线的运行期防御降级必须有留痕。
+        self.assertTrue(any("运行期 auto 防御" in w for w in result.get("warnings", [])))
 
     def test_run_once_keeps_all_keys_when_probe_unavailable(self):
         from dj_benchmark.execution import Budget
@@ -4418,6 +4420,10 @@ print('[1/1] OP [fake_mapper] Done in 31.000s. Left 1 samples.')
         once.assert_called_once()
         with self.assertRaisesRegex(ConfigError, "无法读取共享 payload"):
             runner.run_worker(str(self.root / "missing.json"))
+        corrupt = self.root / "corrupt.json"
+        corrupt.write_text("{截断的半写文件", encoding="utf-8")
+        with self.assertRaisesRegex(ConfigError, "无法读取共享 payload"):
+            runner.run_worker(str(corrupt))
 
     def test_suite_lock_rejects_non_posix(self):
         from unittest.mock import patch

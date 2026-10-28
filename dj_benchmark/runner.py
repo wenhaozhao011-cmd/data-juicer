@@ -292,6 +292,15 @@ def _gates(result, group, statistics):
         or recipe.get("elastic_juicer_adaptive_batching")
     ):
         reasons.append("自动并发或自动批大小开启，不满足受控基线")
+    dropped_compat = (result.get("compat_assumptions") or {}).get("dropped_keys") or []
+    if any(
+        key in dropped_compat
+        for key in ("auto_op_parallelism", "adaptive_batch_size", "elastic_juicer_adaptive_batching")
+    ):
+        # 键被裁剪意味着目标 DJ 不支持该开关、不可能开启；运行期防御失效，改由 load 期受控矩阵校验承担，需留痕。
+        result.setdefault("warnings", []).append(
+            "目标 DJ 不认识自动并发/自适应批大小开关，已裁剪；受控基线不再有运行期 auto 防御，依赖 load 期受控矩阵校验"
+        )
     if result.get("model_unchanged") is False or result.get("validation_unchanged") is False:
         reasons.append("模型或正确性参考在运行期间已变化")
     if result.get("log_input_records") is not None and result["log_input_records"] != result.get("input_records"):
@@ -967,7 +976,7 @@ def _remote_run(group, execution, statistics, run_dir, budget, index, warmup, at
 def run_worker(payload_file):
     try:
         payload = json.loads(Path(payload_file).read_text(encoding="utf-8"))
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise ConfigError(f"远端无法读取共享 payload 文件：{exc}") from exc
     run_dir = Path(payload["run_dir"])
     if (run_dir / "shared_token").read_text(encoding="utf-8") != payload["token"]:
